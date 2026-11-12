@@ -11,7 +11,7 @@ env:
   CARGO_INCREMENTAL: "1"
 jobs:
   verify:
-    runs-on: heavy
+    runs-on: linux
     steps:
       - name: Fetch the exact commit and run the declared checks
         env:
