@@ -1,0 +1,37 @@
+# FreeBSD build and headless run check (.ci/freebsd/run.sh) on the FreeBSD build machine.
+# Hand-written: it runs only when the build definition, the bundled wlroots or the check itself
+# changes on main, or by hand. One job; package downloads stay on the machine's cache disk.
+name: freebsd
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'meson.build'
+      - 'meson_options.txt'
+      - '**/meson.build'
+      - 'subprojects/wlroots/**'
+      - '.ci/freebsd/**'
+      - '.forgejo/workflows/freebsd.yml'
+  workflow_dispatch:
+concurrency:
+  group: freebsd-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  scroll:
+    runs-on: freebsd
+    steps:
+      - name: Fetch the exact commit
+        shell: bash
+        run: |
+          set -eu
+          src="${CI_SOURCE_ROOT:-$HOME/src}/cscroll"
+          mkdir -p "$src"
+          cd "$src"
+          [ -d .git ] || git init -q .
+          git fetch -q --depth 1 "${{ github.server_url }}/${{ github.repository }}.git" "${{ github.sha }}"
+          git checkout -q --force --detach FETCH_HEAD
+          git clean -q -ffdx
+          echo "SRC=$src" >> "$GITHUB_ENV"
+      - name: Build and run headless
+        shell: bash
+        run: bash "$SRC/.ci/freebsd/run.sh"

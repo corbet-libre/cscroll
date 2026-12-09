@@ -41,6 +41,13 @@ runtime or packages a helper that is tightly coupled to its runtime protocol.
 - Directional moves that fall through to another workspace include empty
   declared workspace slots, using numeric/declaration order and the existing
   output-priority rules. No workspace numbers or desktop policy are built in.
+- FreeBSD build portability: Lua 5.4 is found under its versioned
+  pkg-config names (`lua-5.4`, `lua5.4`, `lua54`), readline is looked up with
+  pkg-config before the compiler's default library path, and the two test
+  clients undefine the strict-standard macros on FreeBSD for `memfd_create()`.
+  `.forgejo/workflows/freebsd.yml` builds and runs the compositor headless
+  (pixman renderer) on FreeBSD when the build definition or the bundled wlroots
+  changes. All three are candidates for upstream.
 
 The lifetime regressions use real Wayland clients and isolated headless Scroll
 instances. Run them on the build host with AddressSanitizer enabled:
