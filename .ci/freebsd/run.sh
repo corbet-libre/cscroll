@@ -48,7 +48,7 @@ BUILD_PKGS=(meson ninja pkgconf scdoc basu json-c libevdev pcre2 cairo pango gdk
   libdisplay-info libliftoff seatd libinput libX11 pixman xcb-util-wm xcb-util-errors
   xcb-util-renderutil xwayland hwdata lua54 readline)
 RUN_PKGS=(foot grim wayvnc sway niri xkeyboard-config dejavu gdb jq)
-CBAR_PKGS=(rust gtk4 gtk4-layer-shell pulseaudio luajit-openresty dbus)
+CBAR_PKGS=(rust gtk4 gtk4-layer-shell pulseaudio luajit-openresty dbus cmake)
 ALL=("${BUILD_PKGS[@]}" "${RUN_PKGS[@]}")
 [ -n "$CBAR_URL" ] && ALL+=("${CBAR_PKGS[@]}")
 missing=()
@@ -80,6 +80,7 @@ else
     [ -f "$lpc" ] && ln -sf "$lpc" "$OUT/pc/lua.pc" && export PKG_CONFIG_PATH=$OUT/pc && workarounds+=(lua.pc-alias)
   fi
   if ! setup; then
+    grep -m1 ERROR "$OUT/meson-setup.log"
     export CFLAGS="${CFLAGS:-} -I/usr/local/include" LDFLAGS="${LDFLAGS:-} -L/usr/local/lib"
     workarounds+=(local-include-and-lib-paths)
     setup || true
@@ -144,6 +145,7 @@ if [ -n "$CBAR_URL" ]; then
       CBAR_BIN=$CARGO_TARGET_DIR/debug/cbard
     else
       grep -E '^error|failed to run custom build command|could not compile' "$OUT/cbar-build2.log" | sort -u | head -40
+      grep -A25 'failed to run custom build command' "$OUT/cbar-build2.log" | grep -iE 'error|not found|unsupported|cmake|missing' | head -20
       res "cbar build (default minus bluetooth)" FAIL "$(grep -E 'could not compile|failed to run custom build' "$OUT/cbar-build2.log" | sort -u | tr '\n' ' ' | head -c 400)"
     fi
   fi
@@ -220,7 +222,8 @@ if [ -x "$SCROLL" ]; then
       for t in a b c; do lp+=("$(spawn_foot "loop-$t" 30)"); opened=$((opened + 1)); done
       sleep 1
       for c in "focus left" "move right" "focus right" "workspace 2" "move container to workspace 1" "workspace 1" "fullscreen toggle" "fullscreen toggle" "layout_transpose"; do
-        M "$c" > /dev/null 2>&1 || cmd_fail=$((cmd_fail + 1)); cmds=$((cmds + 1))
+        if ! r=$(M "$c" 2>&1); then cmd_fail=$((cmd_fail + 1)); echo "$c: $(echo "$r" | jq -r '.[0].error? // empty' 2> /dev/null | head -c 80)" >> "$OUT/refused.txt"; fi
+        cmds=$((cmds + 1))
       done
       M kill > /dev/null 2>&1 && closed=$((closed + 1))
       if [ $((opened % 30)) -eq 0 ]; then
@@ -240,6 +243,7 @@ if [ -x "$SCROLL" ]; then
       res "open/close loop" "DIED" "$opened opened, $closed closed"
       FAILED=1
     fi
+    [ -f "$OUT/refused.txt" ] && sort "$OUT/refused.txt" | uniq -c | sort -rn | head -10
     M -t get_tree > "$OUT/tree-end.json"
     stop_session "$SCROLLMSG"
   else
