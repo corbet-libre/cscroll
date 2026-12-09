@@ -8,7 +8,7 @@
 #include "sway/input/seat.h"
 #include "sway/tree/workspace.h"
 #include "sway/tree/arrange.h"
-#include "sway/output.h"
+#include "sway/tree/container.h"
 #include "list.h"
 #include "sway/log.h"
 #include "stringop.h"
@@ -89,7 +89,7 @@ int parse_into_modifiers(int argc, char **argv,
 			++success;
 		}
 
-        if (strcasecmp(argv[i], "focus") == 0) {
+		if (strcasecmp(argv[i], "focus") == 0) {
 			modifiers->focus = true;
 			modifiers->focus_set = true;
 			++success;
@@ -99,7 +99,7 @@ int parse_into_modifiers(int argc, char **argv,
 			++success;
 		}
 
-        if (strcasecmp(argv[i], "center_horiz") == 0) {
+		if (strcasecmp(argv[i], "center_horiz") == 0) {
 			modifiers->center_horizontal = true;
 			modifiers->center_horizontal_set = true;
 			++success;
@@ -108,7 +108,7 @@ int parse_into_modifiers(int argc, char **argv,
 			modifiers->center_horizontal_set = true;
 			++success;
 		}
-        if (strcasecmp(argv[i], "center_vert") == 0) {
+		if (strcasecmp(argv[i], "center_vert") == 0) {
 			modifiers->center_vertical = true;
 			modifiers->center_vertical_set = true;
 			++success;
@@ -118,13 +118,33 @@ int parse_into_modifiers(int argc, char **argv,
 			++success;
 		}
 
-        if (strcasecmp(argv[i], "reorder_auto") == 0) {
+		if (strcasecmp(argv[i], "reorder_auto") == 0) {
 			modifiers->reorder = REORDER_AUTO;
 			modifiers->reorder_set = true;
 			++success;
 		} else if (strcasecmp(argv[i], "noreorder_auto") == 0) {
 			modifiers->reorder = REORDER_LAZY;
 			modifiers->reorder_set = true;
+			++success;
+		}
+
+		if (strcasecmp(argv[i], "floating") == 0) {
+			modifiers->floating = true;
+			modifiers->floating_set = true;
+			++success;
+		} else if (strcasecmp(argv[i], "nofloating") == 0) {
+			modifiers->floating = false;
+			modifiers->floating_set = true;
+			++success;
+		}
+
+		if (strcasecmp(argv[i], "infinite") == 0) {
+			modifiers->infinite = true;
+			modifiers->infinite_set = true;
+			++success;
+		} else if (strcasecmp(argv[i], "noinfinite") == 0) {
+			modifiers->infinite = false;
+			modifiers->infinite_set = true;
 			++success;
 		}
 	}
@@ -137,7 +157,9 @@ int parse_into_modifiers(int argc, char **argv,
 
 static struct cmd_results *cmd_workspace_layout_default_mode(int argc, char **argv, int mode_location) {
 	const char expected[] = "Expected 'workspace <name> layout_default_mode "
-		"[<h|v> <after|before|end|beg> <focus|nofocus> <center_horiz|nocenter_horiz> <center_vert|nocenter_vert> <reorder_auto|noreorder_auto>]";
+		"[<h|v> <after|before|end|beg> <focus|nofocus> <center_horiz|nocenter_horiz> "
+		"<center_vert|nocenter_vert> <reorder_auto|noreorder_auto> <floating|nofloating> "
+		"<infinite|noinfinite>]";
 	if (mode_location == 0) {
 		return cmd_results_new(CMD_INVALID, "%s", expected);
 	}
@@ -292,46 +314,9 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
 	}
 
 	if (strcasecmp(argv[0], "split") == 0) {
-		const char *expected = "Expected 'workspace split [h|v|reset] [<fraction>] [<gap>]'";
-		struct sway_workspace *workspace = config->handler_context.workspace;
-		if (!workspace) {
-			return cmd_results_new(CMD_INVALID,
-					"This command only works when called from a workspace");
-		}
-		enum sway_workspace_split split = WORKSPACE_SPLIT_VERTICAL;
-		double fraction = 0.5;
-		int gap = 0;
-		if (argc > 1) {
-			if (strcasecmp(argv[1], "h") == 0) {
-				split = WORKSPACE_SPLIT_HORIZONTAL;
-			} else if (strcasecmp(argv[1], "v") == 0) {
-				split = WORKSPACE_SPLIT_VERTICAL;
-			} else if (strcasecmp(argv[1], "reset") == 0) {
-				workspace_split_reset(workspace);
-				return cmd_results_new(CMD_SUCCESS, NULL);
-			} else {
-				return cmd_results_new(CMD_INVALID, "%s", expected);
-			}
-			if (argc > 2) {
-				char *end;
-				fraction = strtod(argv[2], &end);
-				if (*end) {
-					return cmd_results_new(CMD_INVALID, "%s", expected);
-				}
-				fraction = fmin(fmax(0.1, fraction), 0.9);
-				if (argc > 3) {
-					gap = strtol(argv[3], &end, 10);
-					if (*end) {
-						return cmd_results_new(CMD_INVALID, "%s", expected);
-					}
-					if (gap < 0) {
-						gap = 0;
-					}
-				}
-			}
-		}
-		workspace_split(workspace, split, fraction, gap);
-		return cmd_results_new(CMD_SUCCESS, NULL);
+		sway_log(SWAY_INFO,
+				"'workspace split' is deprecated, use 'virtual_output split'");
+		return cmd_virtual_output(argc, argv);
 	}
 
 	int output_location = -1;
@@ -397,11 +382,6 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
 					"Can't run this command while there's no outputs connected.");
 		}
 
-		if (root->fullscreen_global) {
-			return cmd_results_new(CMD_FAILURE,
-				"Can't switch workspaces while fullscreen global");
-		}
-
 		bool auto_back_and_forth = true;
 		while (strcasecmp(argv[0], "--no-auto-back-and-forth") == 0) {
 			auto_back_and_forth = false;
@@ -457,6 +437,10 @@ struct cmd_results *cmd_workspace(int argc, char **argv) {
 		}
 		if (!ws) {
 			return cmd_results_new(CMD_FAILURE, "No workspace to switch to");
+		}
+		if (root->fullscreen_global) {
+			container_fullscreen_disable(root->fullscreen_global);
+			arrange_root();
 		}
 		workspace_switch(ws);
 		seat_consider_warp_to_focus(seat);

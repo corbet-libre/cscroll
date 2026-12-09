@@ -380,6 +380,21 @@ function scroll.container_get_geometry(container) end
 --- @return table|nil
 function scroll.container_get_animated_geometry(container) end
 
+---
+--- Returns a table with the container's animated values,
+--- or nil if the container is invalid.
+--- This reflects the current animated variable values.
+--- The keys and values of that table are:
+---   x: number
+---   y: number
+---   width: number
+---   height: number
+---   animating: boolean
+---
+--- @param container integer
+---
+--- @return table|nil
+function scroll.container_get_animated_values(container) end
 
 ---
 --- Returns a string with the fullscreen state for container.
@@ -512,6 +527,8 @@ function scroll.workspace_get_floating(workspace) end
 ---   focus: true|false
 ---   center_horizontal: true|false
 ---   center_vertical: true|false
+---   floating: true|false
+---   infinite: true|false
 ---
 --- @param workspace integer
 ---
@@ -529,6 +546,8 @@ function scroll.workspace_get_mode(workspace) end
 ---   focus: true|false
 ---   center_horizontal: true|false
 ---   center_vertical: true|false
+---   floating: true|false
+---   infinite: true|false
 ---
 --- @param workspace integer
 --- @param modifiers table
@@ -577,20 +596,6 @@ function scroll.workspace_get_height(workspace) end
 function scroll.workspace_get_pin(workspace) end
 
 ---
---- Returns a table with the split state for workspace.
---- The keys and values of that table are:
----
----   split: "none"|"top"|"bottom"|"left"|"right"
----   fraction: number
----   gap: integer
----   sibling: the sibling workspace's ID
----
---- @param workspace integer
----
---- @return table
-function scroll.workspace_get_split(workspace) end
-
----
 --- Returns the workspace's output ID, or nil if none.
 ---
 --- @param workspace integer
@@ -625,16 +630,92 @@ function scroll.output_get_active_workspace(output) end
 ---
 --- Returns an array with all the existing workspaces assigned to output.
 ---
---- @praam output integer
+--- @param output integer
 ---
 --- @return integer[]
 function scroll.output_get_workspaces(output) end
+
+---
+--- Returns an array with a table describing each virtual output of `output`.
+--- The internal nodes of the split tree (which hold no workspaces) are not
+--- included. Each table has these fields:
+---
+---   name: string                     Virtual output name.
+---   visible: boolean                 Whether it is currently visible.
+---   active: boolean                  Whether it is the active virtual output.
+---   rect: table                      Effective geometry (x, y, width, height).
+---   split_rect: table                Geometry without the maximize override.
+---   usable_rect: table               Usable area (x, y, width, height).
+---   workspaces: integer[]            IDs of its workspaces.
+---   workspace_names: string[]        Names of its workspaces.
+---   active_workspace: integer|nil    ID of its active workspace.
+---   maximized: boolean               Output's maximize_virtual_output flag.
+---
+--- Returns an empty array if the output is invalid or has no virtual outputs.
+---
+--- @param output integer
+---
+--- @return table[]
+function scroll.output_get_virtual_outputs(output) end
 
 ---
 --- Returns an array with all the outputs (displays).
 ---
 --- @return integer[]
 function scroll.root_get_outputs() end
+
+---
+--- Returns an array with all the spaces' names.
+---
+--- @return integer[]
+function scroll.root_get_spaces() end
+
+---
+-- Returns a table describing the space `name`, as returned by
+-- `root_get_spaces()`, or nil if it doesn't exist.
+-- The table contains the same data as each space in the reply of the
+-- IPC GET_SPACES message (see *scroll-ipc*(7)):
+--
+-- name: the name of the space
+-- layout: the original layout of the space
+-- tiling: an array with the space's tiling containers
+-- floating: an array with the space's floating containers
+--
+-- Each space container is a table with these keys and values:
+--
+-- layout: "horizontal", "vertical" or "none"
+-- x, y, width, height: the saved geometry. For tiling containers,
+--     in layout coordinates. For floating containers, as fractions of the
+--     output's size, relative to the output's origin
+-- width_fraction, height_fraction: the fraction of the viewport size
+--     used by the container
+-- focused: true if this is the container that was focused when the space
+--     was saved
+-- focused_inactive: true if this is the focused inactive child of its
+--     parent container
+-- children: if the container has children, an array with them
+-- view: if the container is a leaf, a table describing its view, with
+--     keys:
+--         con_id (the ID of the view's container, nil if the view was
+--             unmapped after saving the space)
+--         app_id (Wayland) or class (XWayland)
+--         title
+--         content_scale
+---
+--- @param name string
+---
+--- @return table|nil
+function scroll.space_get(name) end
+
+---
+--- Returns a string with the JSON description of the space `name`, or nil
+--- if it doesn't exist. See `space_get(name)` or `man 5 scroll` for a description
+--- of the data.
+---
+--- @param name string
+---
+--- @return string
+function scroll.space_get_json(name) end
 
 ---
 --- Returns an array with all the containers in the scratchpad.
@@ -694,6 +775,15 @@ function scroll.scratchpad_hide(container) end
 ---
 --- This function returns an id you need to store if you want to be able to
 --- remove the callback later.
+---
+--- Callbacks can run any command, so they are never called while the
+--- compositor is in the middle of an operation. They run as soon as the
+--- operation that caused their event is complete. If it was a command, that
+--- is before the next command of its list; if it was scroll.command() or
+--- another function of this API, before the function returns. "view_map"
+--- callbacks run when the for_window rules of the new window have been
+--- applied, before it gets focus, and "view_unmap" and "close" IPC event
+--- callbacks while the window still exists.
 ---
 --- @param event string
 --- @param cb_func function

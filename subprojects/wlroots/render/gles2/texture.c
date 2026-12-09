@@ -67,13 +67,25 @@ static bool gles2_texture_update_from_buffer(struct wlr_texture *wlr_texture,
 		wlr_buffer_end_data_ptr_access(buffer);
 		return false;
 	}
+	if (stride % drm_fmt->bytes_per_block != 0) {
+		wlr_buffer_end_data_ptr_access(buffer);
+		wlr_log(WLR_DEBUG, "Cannot update texture: stride %zu must be "
+			"divisible by %d bytes-per-block", stride, drm_fmt->bytes_per_block);
+		return false;
+	}
 
 	struct wlr_egl_context prev_ctx;
-	wlr_egl_make_current(texture->renderer->egl, &prev_ctx);
+	if (!wlr_egl_make_current(texture->renderer->egl, &prev_ctx)) {
+		wlr_buffer_end_data_ptr_access(buffer);
+		return false;
+	}
+
 
 	push_gles2_debug(texture->renderer);
+	glGetError(); // Clear the error flag
 
 	glBindTexture(GL_TEXTURE_2D, texture->tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
 	int rects_len = 0;
 	const pixman_box32_t *rects = pixman_region32_rectangles(damage, &rects_len);
@@ -91,6 +103,8 @@ static bool gles2_texture_update_from_buffer(struct wlr_texture *wlr_texture,
 			fmt->gl_format, fmt->gl_type, data);
 	}
 
+	bool ok = glGetError() == GL_NO_ERROR;
+
 	glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, 0);
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS_EXT, 0);
 	glPixelStorei(GL_UNPACK_SKIP_ROWS_EXT, 0);
@@ -103,7 +117,7 @@ static bool gles2_texture_update_from_buffer(struct wlr_texture *wlr_texture,
 
 	wlr_buffer_end_data_ptr_access(buffer);
 
-	return true;
+	return ok;
 }
 
 void gles2_texture_destroy(struct wlr_gles2_texture *texture) {
@@ -179,12 +193,6 @@ static bool gles2_texture_read_pixels(struct wlr_texture *wlr_texture,
 		return false;
 	}
 
-	if (fmt->gl_format == GL_BGRA_EXT && !texture->renderer->exts.EXT_read_format_bgra) {
-		wlr_log(WLR_ERROR,
-			"Cannot read pixels: missing GL_EXT_read_format_bgra extension");
-		return false;
-	}
-
 	const struct wlr_pixel_format_info *drm_fmt =
 		drm_get_pixel_format_info(fmt->drm_format);
 	assert(drm_fmt);
@@ -199,28 +207,30 @@ static bool gles2_texture_read_pixels(struct wlr_texture *wlr_texture,
 		return false;
 	}
 
+	bool ok = false;
+
 	if (!gles2_texture_bind(texture)) {
-		return false;
+		goto out;
 	}
 
 	if (options->wait_timeline != NULL) {
 		int sync_file_fd =
 			wlr_drm_syncobj_timeline_export_sync_file(options->wait_timeline, options->wait_point);
 		if (sync_file_fd < 0) {
-			return false;
+			goto out;
 		}
 
 		struct wlr_gles2_renderer *renderer = texture->renderer;
 		EGLSyncKHR sync = wlr_egl_create_sync(renderer->egl, sync_file_fd);
 		close(sync_file_fd);
 		if (sync == EGL_NO_SYNC_KHR) {
-			return false;
+			goto out;
 		}
 
-		bool ok = wlr_egl_wait_sync(renderer->egl, sync);
+		bool wait_ok = wlr_egl_wait_sync(renderer->egl, sync);
 		wlr_egl_destroy_sync(renderer->egl, sync);
-		if (!ok) {
-			return false;
+		if (!wait_ok) {
+			goto out;
 		}
 	}
 
@@ -231,16 +241,21 @@ static bool gles2_texture_read_pixels(struct wlr_texture *wlr_texture,
 
 	unsigned char *p = wlr_texture_read_pixel_options_get_data(options);
 
+	bool use_pack_row_length = texture->renderer->exts.NV_pack_subimage && options->stride % drm_fmt->bytes_per_block == 0;
+	if (use_pack_row_length) {
+		glPixelStorei(GL_PACK_ROW_LENGTH_NV, options->stride / drm_fmt->bytes_per_block);
+	}
+
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
 	uint32_t pack_stride = pixel_format_info_min_stride(drm_fmt, src.width);
-	if (pack_stride == options->stride && options->dst_x == 0) {
+	if ((pack_stride == options->stride && options->dst_x == 0) || use_pack_row_length) {
 		// Under these particular conditions, we can read the pixels with only
 		// one glReadPixels call
 
 		glReadPixels(src.x, src.y, src.width, src.height, fmt->gl_format, fmt->gl_type, p);
 	} else {
-		// Unfortunately GLES2 doesn't support GL_PACK_ROW_LENGTH, so we have to read
-		// the lines out row by row
+		// Unfortunately bare GLES2 doesn't support GL_PACK_ROW_LENGTH, so we
+		// have to read the lines out row by row
 		for (int32_t i = 0; i < src.height; ++i) {
 			uint32_t y = src.y + i;
 			glReadPixels(src.x, y, src.width, 1, fmt->gl_format,
@@ -248,10 +263,18 @@ static bool gles2_texture_read_pixels(struct wlr_texture *wlr_texture,
 		}
 	}
 
+	if (use_pack_row_length) {
+		glPixelStorei(GL_PACK_ROW_LENGTH_NV, 0);
+	}
+
+	ok = glGetError() == GL_NO_ERROR;
+
+out:
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	wlr_egl_restore_context(&prev_ctx);
 	pop_gles2_debug(texture->renderer);
 
-	return glGetError() == GL_NO_ERROR;
+	return ok;
 }
 
 static uint32_t gles2_texture_preferred_read_format(struct wlr_texture *wlr_texture) {
@@ -285,10 +308,7 @@ static uint32_t gles2_texture_preferred_read_format(struct wlr_texture *wlr_text
 		goto out;
 	}
 
-	if (texture->renderer->exts.EXT_read_format_bgra) {
-		fmt = DRM_FORMAT_XRGB8888;
-		goto out;
-	}
+	fmt = DRM_FORMAT_ABGR8888; // GL_RGBA, GL_UNSIGNED_BYTE
 
 out:
 	wlr_egl_restore_context(&prev_ctx);
@@ -340,6 +360,11 @@ static struct wlr_texture *gles2_texture_from_pixels(
 	if (!pixel_format_info_check_stride(drm_fmt, stride, width)) {
 		return NULL;
 	}
+	if (stride % drm_fmt->bytes_per_block != 0) {
+		wlr_log(WLR_DEBUG, "Cannot upload texture: stride %"PRIu32" must be "
+			"divisible by %d bytes-per-block", stride, drm_fmt->bytes_per_block);
+		return NULL;
+	}
 
 	struct wlr_gles2_texture *texture =
 		gles2_texture_create(renderer, width, height);
@@ -356,15 +381,21 @@ static struct wlr_texture *gles2_texture_from_pixels(
 	}
 
 	struct wlr_egl_context prev_ctx;
-	wlr_egl_make_current(renderer->egl, &prev_ctx);
+	if (!wlr_egl_make_current(renderer->egl, &prev_ctx)) {
+		wl_list_remove(&texture->link);
+		free(texture);
+		return NULL;
+	}
 
 	push_gles2_debug(renderer);
+	glGetError(); // Clear the error flag
 
 	glGenTextures(1, &texture->tex);
 	glBindTexture(GL_TEXTURE_2D, texture->tex);
 
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glPixelStorei(GL_UNPACK_ROW_LENGTH_EXT, stride / drm_fmt->bytes_per_block);
 	glTexImage2D(GL_TEXTURE_2D, 0, internal_format, width, height, 0,
 		fmt->gl_format, fmt->gl_type, data);
@@ -372,10 +403,15 @@ static struct wlr_texture *gles2_texture_from_pixels(
 
 	glBindTexture(GL_TEXTURE_2D, 0);
 
+	bool ok = glGetError() == GL_NO_ERROR;
 	pop_gles2_debug(renderer);
 
 	wlr_egl_restore_context(&prev_ctx);
 
+	if (!ok) {
+		wlr_texture_destroy(&texture->wlr_texture);
+		return NULL;
+	}
 	return &texture->wlr_texture;
 }
 
@@ -403,8 +439,13 @@ static struct wlr_texture *gles2_texture_from_dmabuf(
 	texture->has_alpha = pixel_format_has_alpha(attribs->format);
 
 	struct wlr_egl_context prev_ctx;
-	wlr_egl_make_current(renderer->egl, &prev_ctx);
+	if (!wlr_egl_make_current(renderer->egl, &prev_ctx)) {
+		free(texture);
+		return NULL;
+	}
+
 	push_gles2_debug(texture->renderer);
+	glGetError(); // Clear the error flag
 
 	bool invalid;
 	if (!buffer->tex) {
@@ -423,11 +464,17 @@ static struct wlr_texture *gles2_texture_from_dmabuf(
 		glBindTexture(texture->target, 0);
 	}
 
+	bool ok = glGetError() == GL_NO_ERROR;
 	pop_gles2_debug(texture->renderer);
 	wlr_egl_restore_context(&prev_ctx);
 
 	texture->tex = buffer->tex;
 	wlr_buffer_lock(texture->buffer->buffer);
+
+	if (!ok) {
+		wlr_texture_destroy(&texture->wlr_texture);
+		return NULL;
+	}
 	return &texture->wlr_texture;
 }
 

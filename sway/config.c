@@ -21,6 +21,7 @@
 #include "sway/commands.h"
 #include "sway/config.h"
 #include "sway/criteria.h"
+#include "sway/desktop/animate.h"
 #include "sway/server.h"
 #include "sway/swaynag.h"
 #include "sway/tree/arrange.h"
@@ -92,6 +93,8 @@ static void free_mode(struct sway_mode *mode) {
 		}
 		list_free(mode->gesture_bindings);
 	}
+	list_free_items_and_destroy(mode->imports);
+	list_free(mode->sources);
 	free(mode);
 }
 
@@ -121,12 +124,18 @@ void free_config(struct sway_config *config) {
 		}
 		list_free(config->bars);
 	}
-	list_free(config->cmd_queue);
+	list_free_items_and_destroy(config->cmd_queue);
 	if (config->workspace_configs) {
 		for (int i = 0; i < config->workspace_configs->length; i++) {
 			free_workspace_config(config->workspace_configs->items[i]);
 		}
 		list_free(config->workspace_configs);
+	}
+	if (config->virtual_output_configs) {
+		for (int i = 0; i < config->virtual_output_configs->length; i++) {
+			free_virtual_output_config(config->virtual_output_configs->items[i]);
+		}
+		list_free(config->virtual_output_configs);
 	}
 	if (config->output_configs) {
 		for (int i = 0; i < config->output_configs->length; i++) {
@@ -188,6 +197,7 @@ void free_config(struct sway_config *config) {
 	list_free(config->no_focus);
 	list_free(config->active_bar_modifiers);
 	list_free_items_and_destroy(config->config_chain);
+	animation_config_destroy(config->animations);
 	free(config->floating_scroll_up_cmd);
 	free(config->floating_scroll_down_cmd);
 	free(config->floating_scroll_left_cmd);
@@ -238,6 +248,8 @@ static void config_defaults(struct sway_config *config) {
 	if (!(config->modes = create_list())) goto cleanup;
 	if (!(config->bars = create_list())) goto cleanup;
 	if (!(config->workspace_configs = create_list())) goto cleanup;
+	if (!(config->virtual_output_configs = create_list())) goto cleanup;
+	if (!(config->animations = animation_config_create())) goto cleanup;
 	if (!(config->criteria = create_list())) goto cleanup;
 	if (!(config->no_focus = create_list())) goto cleanup;
 	if (!(config->seat_configs = create_list())) goto cleanup;
@@ -297,10 +309,13 @@ static void config_defaults(struct sway_config *config) {
 	config->snap_respect_gaps_outer = false;
 	config->snap_border_overlap = false;
 	config->focus_ring_length = 0;
+	config->focus_ring_wrap = false;
 	config->gesture_scroll_enable = true;
 	config->gesture_scroll_fingers = 3;
 	config->gesture_scroll_sentitivity = 1.0f;
 	config->gesture_scroll_sentitivity_mouse = 1.0f;
+	config->gesture_scroll_friction = 0.0f;
+	config->infinite_speed_scale = 1.0f;
 
 	if (!(config->lua.state = luaL_newstate())) goto cleanup;
 	if (!(config->lua.scripts = create_list())) goto cleanup;
@@ -325,16 +340,7 @@ static void config_defaults(struct sway_config *config) {
 
 	if (!(config->cmd_queue = create_list())) goto cleanup;
 
-	if (!(config->current_mode = malloc(sizeof(struct sway_mode))))
-		goto cleanup;
-	if (!(config->current_mode->name = malloc(sizeof("default")))) goto cleanup;
-	strcpy(config->current_mode->name, "default");
-	if (!(config->current_mode->keysym_bindings = create_list())) goto cleanup;
-	if (!(config->current_mode->keycode_bindings = create_list())) goto cleanup;
-	if (!(config->current_mode->mouse_bindings = create_list())) goto cleanup;
-	if (!(config->current_mode->switch_bindings = create_list())) goto cleanup;
-	if (!(config->current_mode->gesture_bindings = create_list())) goto cleanup;
-	list_add(config->modes, config->current_mode);
+	if (!(config->current_mode = mode_create("default", false))) goto cleanup;
 
 	config->floating_mod = 0;
 	config->floating_mod_inverse = false;
@@ -368,6 +374,7 @@ static void config_defaults(struct sway_config *config) {
 	config->focus_follows_mouse = FOLLOWS_YES;
 	config->mouse_warping = WARP_OUTPUT;
 	config->focus_wrapping = WRAP_NO;
+	config->workspace_switch_wrapping = true;
 	config->validating = false;
 	config->reloading = false;
 	config->active = false;
@@ -591,6 +598,26 @@ static bool load_config(const char *path, struct sway_config *config,
 	return config->active || !config->validating || config_load_success;
 }
 
+// A mode can import others defined later on, so check at the end
+static void check_imports(void) {
+	for (int i = 0; i < config->modes->length; ++i) {
+		struct sway_mode *mode = config->modes->items[i];
+		for (int j = 0; j < mode->imports->length; ++j) {
+			const char *name = mode->imports->items[j];
+			if (mode_find(name)) {
+				continue;
+			}
+			sway_log(SWAY_ERROR, "Mode `%s' imports unknown mode `%s'",
+					mode->name, name);
+			if (!config->validating) {
+				swaynag_log(config->swaynag_command,
+						&config->swaynag_config_errors,
+						"Mode `%s' imports unknown mode `%s'", mode->name, name);
+			}
+		}
+	}
+}
+
 bool load_main_config(const char *file, bool is_active, bool validating) {
 	char *path;
 	if (file != NULL) {
@@ -659,6 +686,7 @@ bool load_main_config(const char *file, bool is_active, bool validating) {
 	config->reading = true;
 
 	bool success = load_config(path, config, &config->swaynag_config_errors);
+	check_imports();
 
 	if (validating) {
 		free_config(config);

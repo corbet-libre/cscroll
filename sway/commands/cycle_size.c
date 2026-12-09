@@ -8,7 +8,8 @@
 #include "sway/tree/workspace.h"
 #include "sway/tree/layout.h"
 #include "sway/output.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
+#include "sway/desktop/transaction.h"
 #include "util.h"
 
 static const double EPSILON = 0.001;
@@ -89,7 +90,7 @@ static struct cmd_results *cycle_size_floating(enum sway_layout_axis axis, int i
 		current->pending.content_height += grow_height;
 	}
 
-	animation_set_type(ANIMATION_WINDOW_SIZE);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
 	arrange_container(current);
 
 	return cmd_results_new(CMD_SUCCESS, NULL);
@@ -121,7 +122,8 @@ static struct cmd_results *cycle_size_tiled(enum sway_layout_axis axis, int inc)
 			current->width_fraction = output->scroller_options.default_width;
 		}
 		double fraction = current->width_fraction;
-		current->width_fraction = get_closest_fraction(fraction, layout_get_widths(output), inc);
+		layout_fit_set_fraction(current, AXIS_HORIZONTAL,
+			get_closest_fraction(fraction, layout_get_widths(output), inc));
 		if (layout == L_HORIZ) {
 			// If it has children, propagate its width_fraction, overwriting whatever they had
 			for (int i = 0; i < current->pending.children->length; ++i) {
@@ -134,7 +136,8 @@ static struct cmd_results *cycle_size_tiled(enum sway_layout_axis axis, int inc)
 			current->height_fraction = output->scroller_options.default_height;
 		}
 		double fraction = current->height_fraction;
-		current->height_fraction = get_closest_fraction(fraction, layout_get_heights(output), inc);
+		layout_fit_set_fraction(current, AXIS_VERTICAL,
+			get_closest_fraction(fraction, layout_get_heights(output), inc));
 		if (layout == L_VERT) {
 			// If it has children, propagate its width_fraction, overwriting whatever they had
 			for (int i = 0; i < current->pending.children->length; ++i) {
@@ -144,7 +147,7 @@ static struct cmd_results *cycle_size_tiled(enum sway_layout_axis axis, int inc)
 		}
 	}
 
-	animation_set_type(ANIMATION_WINDOW_SIZE);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
 	if (current->pending.parent) {
 		arrange_container(current->pending.parent);
 	} else {

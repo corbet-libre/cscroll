@@ -50,7 +50,7 @@ only supports one layout, a scrolling layout similar to
 [PaperWM](https://github.com/paperwm/PaperWM), [niri](https://github.com/YaLTeR/niri)
 or [hyprscroller](https://github.com/dawsers/hyprscroller).
 
-[video.mp4](https://github.com/user-attachments/assets/ef244c68-8376-4ba0-a793-198a5a697922)
+[video.mp4](https://github.com/user-attachments/assets/7b6a4876-7328-4235-a0dc-d97acb65ec49)
 
 *scroll* works very similarly to *hyprscroller*, and it is also mostly
 compatible with *sway* configurations aside from the window layout. It
@@ -78,6 +78,12 @@ supports some added features:
 * Lua scripting: scroll provides a lua API to script the window manager, and
   a Lua REPL to use the API in real-time (`scrollmsg --lua_repl`).
 
+* An [infinite canvas](#infinite-canvas) where you can pan the workspace to place
+  floating windows wherever you want.
+
+* `fitfraction` and `fitsplit` modes where tiled windows are constrained to the
+  viewport, working in a similar way to classic tiled window managers.
+
 * Several full screen modes: `workspace`, `global`, `application` and `layout`.
 
 * Trails and trailmarks: you can define sets of anonymous marks and jump to any
@@ -100,10 +106,13 @@ supports some added features:
   portrait or landscape monitors. You can define the layout orientation per
   output (monitor).
 
-* For ultra-wide displays, you can split a workspace in two and show them both
-  at the same time (`workspace split` command).
+* For ultra-wide displays, you can split a monitor into several virtual
+  outputs (`virtual_output` command).
 
 * Optionally, minimize windows to scratchpad.
+
+* `import` key binding modes: You can create, import, reuse, and trigger at
+  runtime different key binding layers.
 
 For more videos explaining the different features, check the
 [TUTORIAL](https://github.com/dawsers/scroll/blob/master/TUTORIAL.md).
@@ -195,6 +204,11 @@ Install scroll: `dnf install scroll`
 
 Thanks to @Diax170 for maintaining a nix flake of scroll in his repository,
 [here](https://github.com/Diax170/scroll-flake).
+
+### Gentoo
+
+There is an ebuild for scroll in the [gentoo-tilarids](https://github.com/tilarids/gentoo-tilarids) overlay,
+[here](https://github.com/tilarids/gentoo-tilarids/blob/main/gui-wm/scroll/scroll-9999.ebuild).
 
 ### Artix Linux and Arch-derived Distributions not Using `systemd`
 
@@ -630,7 +644,9 @@ animations {
 *scroll* provides a quite powerful key binding system where you can use
 keys, mouse buttons or trackpad gestures to run different actions. You can also
 use *modes* which allow you to have modal key bindings, where several actions
-are available when you type a prefix. You can read all about this in `man 5 scroll`.
+are available when you type a prefix. Inside a *mode*, you can `import` other
+*modes* to create complex layers of bindings. You can read all about this in
+`man 5 scroll`.
 
 The main way to set key bindings is through `bindsym`. `bindsym` uses the
 symbols associated to each key in the active keyboard layout. For example,
@@ -705,6 +721,10 @@ mode "modifiers" {
     bindsym w set_mode fitfraction; mode default
     bindsym Shift+w set_mode fitsplit; mode default
     bindsym Ctrl+w set_mode nofit; mode default
+    bindsym f set_mode floating; mode default
+    bindsym Shift+f set_mode nofloating; mode default
+    bindsym i set_mode infinite; mode default
+    bindsym Shift+i set_mode noinfinite; mode default
 
     # Return to default mode
     bindsym Escape mode "default"
@@ -723,6 +743,25 @@ use the name of the mode to add interesting information. Read
 [this section](#screenshots) for an example. It sets the mode name to a
 string that shows the different key bindings for the mode, so you have
 "documentation" on your desktop bar.
+
+To avoid having to duplicate your bindings into different modes, you can `import`
+modes into other modes, allowing you to create different layers of bindings that
+can be triggered at runtime.
+
+```
+# Shared bindings, active in the default and resize modes
+mode "lib" {
+    bindsym XF86AudioMute exec pactl set-sink-mute @DEFAULT_SINK@ toggle
+}
+import lib
+
+mode "resize" {
+    import lib
+    bindsym h set_size h 0.25
+    bindsym l set_size h 0.75
+    bindsym Escape mode default
+}
+```
 
 ### Lock and Suspend
 
@@ -840,7 +879,7 @@ At window creation time, *scroll* can apply several modifiers to the
 current working mode (*h/v*). `set_mode` supports extra arguments:
 
 ``` config
-set_mode [<h|v|t> <after|before|end|beg> <nofit|fitsplit|fitfraction> <focus|nofocus> <center_horiz|nocenter_horiz> <center_vert|nocenter_vert> <reorder_auto|noreorder_auto>]
+set_mode [<h|v|t> <after|before|end|beg> <nofit|fitsplit|fitfraction> <focus|nofocus> <center_horiz|nocenter_horiz> <center_vert|nocenter_vert> <reorder_auto|noreorder_auto> <floating|nofloating> <infinite|noinfinite>]
 ```
 
 1. `<h|v|t>`: set horizontal, vertical, or toggle the current mode.
@@ -869,14 +908,131 @@ regardless of what you do, until you set `reorder_auto` again.
 (or not) on the screen. The default value is the one in your configuration.
 7. `center_vert/nocenter_vert`: It will keep the active window centered
 (or not) in its column. The default value is the one in your configuration.
+8. `floating/nofloating`: floating windows mode. `nofloating` (default) is
+the normal *scroll* behavior, where new windows are tiled. `floating` makes
+any window mapped in this workspace open as a floating window. Only new
+windows are affected, and `for_window` can still override it, so you can use
+`floating disable` as a rule to bring a window back to the tiling layout.
+9. `infinite/noinfinite`: infinite canvas mode. `noinfinite` (default) is the
+normal *scroll* behavior. `infinite` turns the workspace into an
+[infinite canvas](#infinite-canvas) until you set `noinfinite` again.
 
 You can skip any number of parameters when calling the command, and their
 order doesn't matter.
 
 You can set config-time defaults by using the `layout_default_mode` commands.
 There is a global one, another affects only workspaces local to a named output,
-and the last one only affects a named workspace. Search `man 5 scroll` and
-`man 5 scroll-output` for the `layout_default_mode` commands.
+another those of a named virtual output, and the last one only affects a named
+workspace. Search `man 5 scroll` and `man 5 scroll-output` for the
+`layout_default_mode` commands.
+
+### Virtual Outputs
+
+*scroll* supports virtual outputs. A virtual output is a split of a physical
+output. You can split an output (and a virtual output) as many times as you
+want, using the command `virtual_output` (`man 5 scroll`).
+
+``` config
+virtual_output [<name>] split [left|right|up|down] [<fraction>] [<gap>]
+virtual_output [<name>] split reset
+virtual_output [<name>] toggle [on|off]
+virtual_output <name> layout_type horizontal|vertical
+virtual_output <name> layout_default_mode <set_mode arguments>
+```
+
+Commands that work with outputs (`focus output`, `move ... to output`,
+`workspace <name> output`, `workspace next_on_output`), can use virtual outputs
+too..
+
+#### Names
+
+Virtual outputs are named after their position, so you always know what a
+virtual output will be called before it exists, so you can use them in your
+config file.
+
+* The only virtual output of an output that is not split has the name of the
+  output (its connector name, like `DP-2`).
+* Splitting a virtual output called `name` replaces it with two: `name:0` is
+  the left or top part, and `name:1` is the right or bottom part.
+* Removing a split updates the name of the remaining virtual output to be
+  the name of the one that was split.
+
+#### Toggling
+
+A virtual output can be *toggled*. This maximizes the active virtual output to
+cover the whole physical output, while its other virtual outputs are hidden.
+Changing focus to a different virtual output, makes that virtual output the
+visible one.
+
+#### Assigning Workspaces to Virtual Outputs
+
+`workspace <name> output <outputs...>` accepts names of virtual outputs. As
+with outputs, you can list several, and *scroll* will use the first one that
+exists.
+
+```
+workspace 3 output DP-2:1 DP-2 eDP-1
+```
+
+Workspace 3 goes to `DP-2:1` if `DP-2` is split, to `DP-2` if it is not, and
+to `eDP-1` if `DP-2` is not connected.
+
+#### Using Virtual Outputs in your config
+
+You can also pre-configure virtual output splits in your configuration, so
+they are available when *scroll* starts. Workspaces also allow virtual outputs
+to be used in their priority lists, so you are sure *scroll* assigns each
+workspace to the virtual output of your choice. For example, split an
+ultra-wide output in three:
+
+``` config
+# A narrow column on each side for chat and terminals, and a wide one in the
+# middle, with their workspaces:
+
+virtual_output DP-2 split right 0.25 10
+virtual_output DP-2:1 split right 0.6667 10
+
+workspace 1 output DP-2:1:0
+workspace 2 output DP-2:0
+workspace 3 output DP-2:1:1
+
+# The side columns are narrow, stack their windows
+virtual_output DP-2:0 layout_type vertical
+virtual_output DP-2:1:1 layout_type vertical
+```
+
+### Infinite Canvas
+
+A workspace can work as an infinite canvas where its viewport is just a window
+over such canvas, and floating windows can be anywhere.
+
+The viewport of a workspace is either *locked* or not. When it is locked,
+*scroll* works as usual. When it is not, it enables the infinite canvas.
+When the canvas is unlocked, moving the pointer to the outer gaps of the
+workspace, pans the viewport in that direction. `infinite_speed_scale <number>`
+sets a multiplier for the speed of the pan (default is 1.0, 0 disables it).
+
+The viewport is not locked:
+
+* While the focused window is floating. Focusing a tiled window locks it
+  again. Scratchpad and sticky windows do not count, focusing one of them leaves
+  the viewport as it was, locked or not.
+* While the workspace is in `floating` mode (`set_mode floating`).
+* While the workspace is in `infinite` mode (`set_mode infinite`), regardless
+  of the window that has focus.
+* While you drag a window, or something from an application (drag and drop),
+  so you can pan to where you want to drop it.
+* Scrolling gestures unlock the canvas. Focus does not change until you click
+  a window. Scrolling with the mouse (`floating_modifier` and the middle button)
+  works like a swipe and also unlocks the canvas.
+
+Floating windows can be anywhere on the canvas. So to move them to another
+workspace, you need to use `move container to workspace`, or drag them with the
+pointing device. `move absolute position` and `move position cursor` place the
+window on screen, so they work too.
+
+Scratchpad and sticky windows are not on the canvas. They stay where they are
+on screen while the viewport pans.
 
 ### Focus
 
@@ -909,6 +1065,29 @@ its current column. You can still use `beginning/end` to move it to the edges
 of the row if it is alone in a column, or the edges of the column if it has
 siblings in that column.
 
+#### Dragging with Your Pointing Device
+
+You can also drag tiled windows with your pointing device (mouse, trackpad, ..).
+Hold the `floating_modifier` and the left button, or grab their title bar.
+A drag always begins with the window under the pointer. While you are dragging,
+if you want to move its parent container instead:
+
+* Scroll the mouse wheel up to select the column, and down to go back to the
+  window.
+* Click the other mouse button (the right one, unless you use
+  `floating_modifier ... inverse`) to select the column, and again to go back
+  to the window.
+* Use the `tiling_drag_level parent|child|cycle|<level>` command from a key
+  binding. This works for touchpads and other devices with no wheel.
+
+``` config
+bindsym $mod+Ctrl+bracketleft tiling_drag_level parent
+bindsym $mod+Ctrl+bracketright tiling_drag_level child
+```
+
+The current selection is highlighted with the `client.selected` color, and the
+drop indicator shows the destination.
+
 
 ### Resizing
 
@@ -936,8 +1115,8 @@ can always align any column to the *center*, *left* or *right* of the monitor
 *vertical* mode. For example center a column for easier reading, regardless of
 what happens to the other columns. If you want to go back to automatic mode,
 you need to call `align reset`. However, there is also a configuration option,
-`align_reset_auto yes|no`. It is `yes` by default, which means every time you
-change focus to a window outside of the viewport, the alignment will
+`align_reset_auto yes|no`. It is `yes` by default, which means every time
+changing focus to a window would breaks the alignment, the alignment will
 be reset automatically.
 
 You can also center a window on your workspace using *middle*, it
@@ -1172,9 +1351,11 @@ the current workspace, or *all* of them. See the manual for details.
 The default for scrolling is swiping with three fingers to scroll left, right,
 up or down.
 
-When swiping vertically (a column), *scroll* will scroll the column
-that contains the mouse pointer. This allows you to scroll columns that are
-not the active one if your configuration is set to focus following the mouse.
+The gesture pans the viewport, along the dominant axis of the swipe. Every
+tiled window of the workspace moves with it, and floating windows stay where
+they are. When the gesture ends, *scroll* focuses the farthest window the
+gesture left in view, and arranges the workspace with a `gesture` animation,
+so every column shows its active window again.
 
 You can also use the mouse (Mod + dragging with the center button pressed) to
 scroll.
@@ -1321,10 +1502,12 @@ removing windows (`remove`) or setting the current one as the last one in the
 ring (`set`).
 
 You can use `focus_ring prev|next|first|last` to navigate the ring focusing its
-windows.
+windows. By default navigation stops at both ends of the ring, set the
+`focus_ring_wrap` option to `true` if you want it to wrap around instead.
 
 ``` config
 # focus_ring_length 0
+# focus_ring_wrap false
 bindsym $mod+Shift+bracketleft focus_ring prev
 bindsym $mod+Shift+bracketright focus_ring next
 bindsym $mod+Shift+Return focus_ring set
@@ -1355,6 +1538,9 @@ logic is as follows when you call `pin`:
    the other position.
 2. If the current container is not pinned yet: it will replace the pinned
    container, if any.
+
+During a scrolling gesture (touchpad or mouse), the pinned container moves
+with the rest of the layout. It goes back to its edge when the gesture ends.
 
 ### Window Selection/Moving
 
@@ -1565,7 +1751,7 @@ scroll.add_callback("workspace_create", on_create_ws, nil)
 Examples:
 
 ```
-lua $lua_scripts/workspace_exec.lua 1 workspace split v 0.5
+lua $lua_scripts/workspace_exec.lua 1 virtual_output split right 0.5
 lua $lua_scripts/workspace_exec.lua 3 exec kitty yazi
 lua $lua_scripts/workspace_exec.lua 1 exec kitty
 ```
@@ -1656,10 +1842,10 @@ and equal to the gap between workspaces.
 
 ### General Options
 
-`align_reset_auto`: default is `yes` (`true`). If `true`, every time you
-change focus to a window outside of the viewport, any active alignment
-(`align` command) will be reset automatically, without any need to call
-`align reset`.
+`align_reset_auto`: default is `yes` (`true`). If `true`, alignment through
+the `align` command is reset when changing focus to a new window breaks the
+current alignment. If `false`, you need to call `align reset` to undo the
+alignment.
 
 `cursor_shake_magnify <true|false>`: Default value is `false`. If `true`,
 shaking the cursor will magnify it. It can be useful to find the location of
@@ -1780,10 +1966,17 @@ radius of the top title bar borders. Default is 0.
 `gesture_scroll_fingers`: default is `3`. Number of fingers to use for the
 scrolling gesture.
 
-`gesture_scroll_sentitivity`: default is `1.0`. Increase if you want more
+`gesture_scroll_friction`: default is `0` (disabled). With a higher value, a
+scrolling gesture that ends while moving (a flick) continues. The window to
+focus is chosen from where the layout would stop if friction slowed it down.
+The layout would travel its velocity (pixels per second) divided by this
+value. Try values between `3` and `10`. Works best with
+`animations gesture yes spring ...`.
+
+`gesture_scroll_sensitivity`: default is `1.0`. Increase if you want more
 sensitivity for swiping devices.
 
-`gesture_scroll_sentitivityi_mouse`: default is `1.0`. Increase if you want more
+`gesture_scroll_sensitivity_mouse`: default is `1.0`. Increase if you want more
 sensitivity when scrolling the layout with the mouse.
 
 Negative sensitivities invert the swiping direction (natural vs. reverse).
@@ -1795,7 +1988,13 @@ called `animations`. Within that block there are several options allowed:
 
 `enabled`: (boolean) default is `yes`. Enables/disables animations globally.
 
-`style <clip|scale>`: Default is `clip`. `clip` keeps the resolution of
+`crossfade`: (boolean) default is `yes`. When a window changes size, its client
+sends new content for it. If `yes`, the content the window had fades into the
+new one while the window animates to its new. *scroll* needs to keep the old
+content of the window until the animation ends. If `no`, the old content is
+discarded as soon as the new one arrives.
+
+`style <clip|scale>`: Default is `scale`. `clip` keeps the resolution of
 the client and clips the container while animating. This leads to a part
 of the container showing the background when resizing containers to a
 smaller size, but at the same time, the content is always the same, making it
@@ -1831,9 +2030,14 @@ workspaces`).
 
 `layer_shell`: curve to animate layer shell surfaces and popups.
 
-`fade_in`: curve to animate the opacity of an opening window.
+`fade_in`: curve to animate an increase in opacity, for example, when opening
+a window.
 
-`fade_out`: curve to animate the opacity of a closing window.
+`fade_out`: curve to animate a decrease in opacity, for example, when closing
+a window.
+
+`gesture`: animation used when a scrolling gesture (touchpad, or mouse with
+the middle button) ends, and windows move to their final positions.
 
 Format of an animation curve:
 
@@ -1872,6 +2076,31 @@ animations {
     window_open yes 300 var 3 [ 0 0 1 1 ]
     window_move yes 300 var 3 [ 0.215 0.61 0.355 1 ] off 0.05 6 [0 0.6 0.4 0 1 0 0.4 -0.6 1 -0.6]
     window_size yes 300 var 3 [ -0.35 0 0 0.5 ]
+}
+```
+
+Instead of a duration and Bezier curves, any of the animations above can be a
+spring or a decay, which do not have a fixed duration:
+
+- `<enabled> spring <response_ms> <damping_ratio>`. The animation moves like a
+  spring attached to the final value. `response_ms` is roughly the time it
+  takes to get there. With a `damping_ratio` of `1` it gets there as fast as
+  possible without going past it, with lower values it bounces, and with
+  higher values it approaches slowly. If the animation interrupts another
+  one, or follows a gesture, a spring starts with the velocity the animation
+  had at that moment, instead of starting from rest like a curve does.
+
+- `<enabled> decay <rate>`. The animation starts at its fastest and slows
+  down like something stopped by friction. The higher the `rate`, the
+  shorter the animation.
+
+Example:
+
+``` config
+animations {
+    window_move yes spring 350 0.8
+    gesture yes spring 400 1
+    window_size yes decay 12
 }
 ```
 
@@ -2177,6 +2406,16 @@ features, among them:
 
 * Lua scripting: scroll provides a lua API to script the window manager.
 
+* An [infinite canvas](#infinite-canvas) where you can pan the workspace to place
+  floating windows wherever you want.
+
+* `fitfraction` and `fitsplit` modes where tiled windows are constrained to the
+  viewport, working in a similar way to classic tiled window managers.
+
+
+https://github.com/user-attachments/assets/335d4f53-e2e2-4b39-adc2-1de2aefbae6e
+
+
 * Several full screen modes: `workspace`, `global`, `application` and `layout`.
 
 * Trackpad/Mouse scrolling: You can use the trackpad or mouse dragging to
@@ -2186,8 +2425,8 @@ features, among them:
   portrait or landscape monitors. You can define the layout orientation per
   output (monitor).
 
-* For ultra-wide displays, you can split a workspace in two and show them both
-  at the same time (`workspace split` command).
+* For ultra-wide displays, split a monitor into several virtual outputs
+  (`virtual_output` command).
 
 Aside from the differences mentioned above, *scroll* adds many new commands
 and configuration options. For those familiar with *sway*, this is a list that
@@ -2200,7 +2439,8 @@ each one of them:
 
 `align_reset_auto`, `animations`, `cursor_shake_magnify`,
 `cursor_shake_magnify_sensitivity`, `cycle_size_wrap`, `focus_ring_length`,
-`fullscreen_movefocus`, `gesture_scroll_enable`, `gesture_scroll_fingers`,
+`focus_ring_wrap`, `fullscreen_movefocus`,
+`gesture_scroll_enable`, `gesture_scroll_fingers`, `gesture_scroll_friction`,
 `gesture_scroll_sensitivity`,  `jump_labels_background`, `jump_labels_color`,
 `jump_labels_keys`, `jump_labels_scale`, `layout_Default_mode`, `layout_default_height`,
 `layout_default_width`, `layout_heights`, `layout_widths`, `maximize_if_single`,
@@ -2218,7 +2458,7 @@ each one of them:
 `move beginning|end nomode`, `pin`, `resize` for floating windows,
 `scale_content`, `scale_workspace`, `scratchpad_minimize_view`,
 `scratchpad jump`, `selection`, `set_mode`, `set_size`, `space`,
-`toggle_size`, `trail`, `trailmark`
+`tiling_drag_level`, `toggle_size`, `trail`, `trailmark`
 
 ### Config or Runtime Commands
 
@@ -2228,9 +2468,9 @@ insertion location.
 `center_horizontal_if_fits`, `center_vertical_if_fits`,
 `default_decoration`, `default_border csd`, `default_floating_border csd`,
 `focus_follows_mouse full`, `focus_wrapping stay`,
-`fullscreen_on_request default|layout`, `titlebar_border_radius`,
+`fullscreen_on_request default|layout`, `import`, `titlebar_border_radius`,
 `kill focused|unfocused|all`, `send_shortcut`, `workspace swap`,
-`workspace split`, `xdg_activation_force`
+`virtual_output`, `xdg_activation_force`
 
 `lua`, `lua_eval` and API
 

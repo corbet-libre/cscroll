@@ -37,6 +37,7 @@ struct wlr_drag_icon;
 struct wlr_surface;
 
 struct wlr_scene_node;
+struct wlr_scene_tree;
 struct wlr_scene_buffer;
 struct wlr_scene_output_layout;
 
@@ -63,6 +64,7 @@ struct wlr_scene_workspace_data {
 	double x, y;
 	double width, height;
 	double scale;
+	double wx, wy; // workspace origin wrt physical output (for virtual outputs)
 };
 
 struct wlr_scene_view_data {
@@ -80,6 +82,8 @@ struct wlr_scene_layer_surface_data {
 struct wlr_scene_callbacks {
 	bool (*fullscreen_global_enabled)(void);
 	bool (*overview_workspaces_enabled)(void);
+	bool (*node_at_tree)(struct wlr_scene_tree *tree, double lx, double ly,
+			struct wlr_scene_node_at_data *data);
 	bool (*node_at)(struct wlr_scene_node *node, double lx, double ly,
 			struct wlr_scene_node_at_data *data);
 	bool (*workspace_data)(struct wlr_scene_node *node, struct wlr_scene_workspace_data *data);
@@ -88,6 +92,7 @@ struct wlr_scene_callbacks {
 	double (*view_content_scale)(struct wlr_surface *surface);
 	bool (*layer_surface_data)(struct wlr_layer_surface_v1 *layer_surface, struct wlr_scene_layer_surface_data *data);
 	void (*animate)(struct wlr_output *output);
+	bool (*output_needs_frame)(struct wlr_output *output);
 };
 
 enum wlr_scene_node_type {
@@ -101,7 +106,7 @@ enum wlr_scene_node_type {
 struct wlr_scene_node_info {
 	struct wlr_output *wlr_output;	// wlr_output the node belongs to (if tiled, otherwise NULL)
 	void *workspace;
-	struct wlr_box *output_box;
+	struct wlr_box output_box;  // if not empty, clips the node and its descendants
 	bool background;	// bakground layer shell, usually the wallpaper
 };
 
@@ -142,6 +147,11 @@ struct wlr_scene_tree {
 	struct wlr_scene_node node;
 
 	struct wl_list children; // wlr_scene_node.link
+
+	struct {
+		struct wlr_fbox bounding_box;
+		bool bounding_box_valid;
+	} WLR_PRIVATE;
 };
 
 /** The root scene-graph node. */
@@ -432,6 +442,12 @@ void wlr_scene_node_for_each_buffer(struct wlr_scene_node *node,
  */
 struct wlr_scene_node *wlr_scene_node_at(struct wlr_scene_node *node,
 	double lx, double ly, double *nx, double *ny, void *data);
+/**
+ * This function is only meant to be called from the node_at_tree callback.
+ * Returns true if one of the descendants of the tree is the node at the point.
+ */
+bool wlr_scene_node_at_children(struct wlr_scene_tree *tree,
+	double lx, double ly, struct wlr_scene_node_at_data *data);
 
 /**
  * Return the output that owns this node (if tiled, otherwise NULL)
@@ -439,9 +455,43 @@ struct wlr_scene_node *wlr_scene_node_at(struct wlr_scene_node *node,
 struct wlr_output *wlr_scene_node_info_get_output(struct wlr_scene_node *node);
 
 /**
+ * Set the output that owns this node and will clip this node and its descendants
+ * Use this function instead of assigning the field directly to compute damage
+ * correctly.
+ */
+void wlr_scene_node_info_set_output(struct wlr_scene_node *node,
+	struct wlr_output *wlr_output);
+
+/**
  * Return the workspace box info from this node (NULL if it doesn't have one)
 */
-struct wlr_box *wlr_scene_node_info_get_workspace_box(struct wlr_scene_node *node);
+struct wlr_box *wlr_scene_node_info_get_output_box(struct wlr_scene_node *node);
+
+/**
+ * Set the box this node and its descendants are clipped against. Use this function
+ * instead of assigning the field directly, so it damages the region the node used
+ * to cover and recomputes its visibility. NULL or an empty box means no clipping.
+ */
+void wlr_scene_node_info_set_output_box(struct wlr_scene_node *node,
+	const struct wlr_box *box);
+
+/**
+ * Return the workspace that owns this node.
+*/
+void *wlr_scene_node_info_get_workspace(struct wlr_scene_node *node);
+
+/**
+ * Set the workspace that owns this node.
+ */
+void wlr_scene_node_info_set_workspace(struct wlr_scene_node *node,
+	void *workspace);
+
+/**
+ * Reset the workspace that owns this node and its children. Called when
+ * the workspace pointer is about to be released.
+ */
+void wlr_scene_node_info_reset_workspace(struct wlr_scene_node *node,
+	void *workspace);
 
 /**
  * Create a new scene-graph.

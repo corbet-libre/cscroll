@@ -18,7 +18,7 @@
 #include "sway/tree/view.h"
 #include "sway/tree/workspace.h"
 #include "sway/xdg_decoration.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 
 static struct sway_xdg_popup *popup_create(
 	struct wlr_xdg_popup *wlr_popup, struct sway_view *view,
@@ -51,17 +51,22 @@ static void popup_unconstrain(struct sway_xdg_popup *popup) {
 		// is null if in the scratchpad
 		return;
 	}
-	popup->scene_tree->node.info.workspace =
-		layout_overview_workspaces_enabled() ? workspace : NULL;
+	wlr_scene_node_info_set_workspace(&popup->scene_tree->node,
+		layout_overview_workspaces_enabled() ? workspace : NULL);
 
+	struct sway_layout_transform transform;
+	layout_transform_container_get(view->container, false, &transform);
 	float scale = view_is_content_scaled(view) ? view_get_content_scale(view) : 1.0f;
-	scale *= layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0f;
+	scale *= transform.scale;
 
 	// the output box expressed in the coordinate system of the toplevel parent
 	// of the popup
+	double content_x = view->container->pending.content_x;
+	double content_y = view->container->pending.content_y;
+	layout_transform_point(&transform, &content_x, &content_y);
 	struct wlr_box output_toplevel_sx_box = {
-		.x = (workspace->x - view->container->pending.content_x + view->geometry.x) / scale,
-		.y = (workspace->y - view->container->pending.content_y + view->geometry.y) / scale,
+		.x = (workspace->x - content_x + view->geometry.x) / scale,
+		.y = (workspace->y - content_y + view->geometry.y) / scale,
 		.width = workspace->width / scale,
 		.height = workspace->height / scale,
 	};
@@ -386,7 +391,7 @@ static void handle_set_title(struct wl_listener *listener, void *data) {
 	struct sway_view *view = &xdg_shell_view->view;
 	view_update_title(view, false);
 	view_execute_criteria(view);
-	transaction_commit_dirty_delayed();
+	transaction_commit_dirty();
 }
 
 static void handle_set_app_id(struct wl_listener *listener, void *data) {
@@ -395,7 +400,7 @@ static void handle_set_app_id(struct wl_listener *listener, void *data) {
 	struct sway_view *view = &xdg_shell_view->view;
 	view_update_app_id(view);
 	view_execute_criteria(view);
-	transaction_commit_dirty_delayed();
+	transaction_commit_dirty();
 }
 
 static void handle_new_popup(struct wl_listener *listener, void *data) {
@@ -424,7 +429,7 @@ static void handle_request_maximize(struct wl_listener *listener, void *data) {
 	wlr_xdg_surface_schedule_configure(toplevel->base);
 
 	struct sway_container *container = xdg_shell_view->view.container;
-	animation_set_type(ANIMATION_WINDOW_SIZE);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
 	layout_toggle_size_container(container, 1.0, 1.0);
 	transaction_commit_dirty();
 }
@@ -465,7 +470,7 @@ static void handle_request_fullscreen(struct wl_listener *listener, void *data) 
 	if (req->fullscreen && req->fullscreen_output && req->fullscreen_output->data) {
 		struct sway_output *output = req->fullscreen_output->data;
 		struct sway_workspace *ws = output_get_active_workspace(output);
-		if (ws && !container_is_scratchpad_hidden(container) &&
+		if (ws && !container_is_scratchpad_hidden_or_child(container) &&
 				container->pending.workspace != ws) {
 			if (container_is_floating(container)) {
 				workspace_add_floating(ws, container);
@@ -668,5 +673,5 @@ void xdg_toplevel_tag_manager_v1_handle_set_tag(struct wl_listener *listener, vo
 	free(xdg_shell_view->tag);
 	xdg_shell_view->tag = strdup(event->tag);
 	view_execute_criteria(view);
-	transaction_commit_dirty_delayed();
+	transaction_commit_dirty();
 }

@@ -84,6 +84,8 @@ static const struct cmd_handler handlers[] = {
 	{ "fullscreen_on_request", cmd_fullscreen_on_request },
 	{ "gaps", cmd_gaps },
 	{ "hide_edge_borders", cmd_hide_edge_borders },
+	{ "import", cmd_import },
+	{ "infinite_speed_scale", cmd_infinite_speed_scale },
 	{ "input", cmd_input },
 	{ "lua", cmd_lua },
 	{ "lua_eval", cmd_lua_eval },
@@ -111,8 +113,10 @@ static const struct cmd_handler handlers[] = {
 	{ "unbindgesture", cmd_unbindgesture },
 	{ "unbindswitch", cmd_unbindswitch },
 	{ "unbindsym", cmd_unbindsym },
+	{ "virtual_output", cmd_virtual_output },
 	{ "workspace", cmd_workspace },
 	{ "workspace_auto_back_and_forth", cmd_ws_auto_back_and_forth },
+	{ "workspace_switch_wrapping", cmd_workspace_switch_wrapping },
 	{ "xdg_activation_force", cmd_xdg_activation_force },
 };
 
@@ -125,9 +129,11 @@ static const struct cmd_handler config_handlers[] = {
 	{ "cycle_size_wrap", cmd_cycle_size_wrap },
 	{ "default_orientation", cmd_default_orientation },
 	{ "focus_ring_length", cmd_focus_ring_length },
+	{ "focus_ring_wrap", cmd_focus_ring_wrap },
 	{ "fullscreen_movefocus", cmd_fullscreen_movefocus },
 	{ "gesture_scroll_enable", cmd_gesture_scroll_enable },
 	{ "gesture_scroll_fingers", cmd_gesture_scroll_fingers },
+	{ "gesture_scroll_friction", cmd_gesture_scroll_friction },
 	{ "gesture_scroll_sensitivity", cmd_gesture_scroll_sensitivity },
 	{ "gesture_scroll_sensitivity_mouse", cmd_gesture_scroll_sensitivity_mouse },
 	{ "include", cmd_include },
@@ -201,6 +207,7 @@ static const struct cmd_handler command_handlers[] = {
 	{ "space", cmd_space },
 	{ "sticky", cmd_sticky },
 	{ "swap", cmd_swap },
+	{ "tiling_drag_level", cmd_tiling_drag_level },
 	{ "title_format", cmd_title_format },
 	{ "toggle_size", cmd_toggle_size },
 	{ "trail", cmd_trail },
@@ -271,6 +278,17 @@ static void set_config_node(struct sway_node *node, bool node_overridden) {
 	}
 }
 
+static void containers_keep(list_t *containers, bool keep) {
+	for (int i = 0; containers && i < containers->length; ++i) {
+		struct sway_container *container = containers->items[i];
+		if (keep) {
+			node_ref(&container->node);
+		} else {
+			node_unref(&container->node);
+		}
+	}
+}
+
 list_t *execute_command(char *_exec, struct sway_seat *seat,
 		struct sway_container *con) {
 	char *cmd;
@@ -294,11 +312,16 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 		return NULL;
 	}
 
-	config->handler_context.seat = seat;
+	static int nesting = 0;
+	const struct sway_handler_context outer_context = config->handler_context;
+	++nesting;
 
-	// Make all transactions belonging to this command be delayed
-	bool old_delay = server.delay_transaction;
-	server.delay_transaction = true;
+	config->handler_context.seat = seat;
+	if (con) {
+		node_ref(&con->node);
+	}
+	lua_flush_earlier_events();
+
 	do {
 		for (; isspace(*head); ++head) {}
 		// Extract criteria (valid for this command list only).
@@ -313,8 +336,11 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 					free(error);
 					goto cleanup;
 				}
+				containers_keep(containers, false);
 				list_free(containers);
 				containers = criteria_get_containers(criteria);
+				// Make sure the containers are not freed until the command ends
+				containers_keep(containers, true);
 				head += strlen(criteria->raw);
 				criteria_destroy(criteria);
 				using_criteria = true;
@@ -357,7 +383,11 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 		}
 
 
-		if (!using_criteria) {
+		if (!using_criteria && con && con->node.destroying) {
+			// A previous command of the list destroyed it
+			list_add(res_list,
+					cmd_results_new(CMD_FAILURE, "No matching node."));
+		} else if (!using_criteria) {
 			if (con) {
 				set_config_node(&con->node, true);
 			} else {
@@ -365,6 +395,7 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 						false);
 			}
 			struct cmd_results *res = handler->handle(argc-1, argv+1);
+			lua_flush_events();
 			list_add(res_list, res);
 			if (res->status == CMD_INVALID) {
 				free_argv(argc, argv);
@@ -375,10 +406,16 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 					cmd_results_new(CMD_FAILURE, "No matching node."));
 		} else {
 			struct cmd_results *fail_res = NULL;
+			bool matched = false;
 			for (int i = 0; i < containers->length; ++i) {
 				struct sway_container *container = containers->items[i];
+				if (container->node.destroying) {
+					continue;
+				}
+				matched = true;
 				set_config_node(&container->node, true);
 				struct cmd_results *res = handler->handle(argc-1, argv+1);
+				lua_flush_events();
 				if (res->status == CMD_SUCCESS) {
 					free_cmd_results(res);
 				} else {
@@ -394,13 +431,24 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 					}
 				}
 			}
-			list_add(res_list,
-					fail_res ? fail_res : cmd_results_new(CMD_SUCCESS, NULL));
+			if (!matched) {
+				list_add(res_list,
+						cmd_results_new(CMD_FAILURE, "No matching node."));
+			} else {
+				list_add(res_list,
+						fail_res ? fail_res : cmd_results_new(CMD_SUCCESS, NULL));
+			}
 		}
 		free_argv(argc, argv);
 	} while(head);
 cleanup:
-	server.delay_transaction = old_delay;
+	if (con) {
+		node_unref(&con->node);
+	}
+	containers_keep(containers, false);
+	if (--nesting > 0) {
+		config->handler_context = outer_context;
+	}
 	free(exec);
 	list_free(containers);
 	return res_list;

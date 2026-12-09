@@ -15,7 +15,6 @@
 #include "sway/log.h"
 #include "stringop.h"
 #include "util.h"
-#include "sway/desktop/animation.h"
 
 int binding_order = 0;
 
@@ -42,7 +41,7 @@ void free_switch_binding(struct sway_switch_binding *binding) {
 /**
  * Returns true if the bindings have the same switch type and state combinations.
  */
-static bool binding_switch_compare(struct sway_switch_binding *binding_a,
+bool binding_switch_compare(struct sway_switch_binding *binding_a,
 		struct sway_switch_binding *binding_b) {
 	if (binding_a->type != binding_b->type) {
 		return false;
@@ -62,7 +61,7 @@ static bool binding_switch_compare(struct sway_switch_binding *binding_a,
  * Note that keyboard layout is not considered, so the bindings might actually
  * not be equivalent on some layouts.
  */
-static bool binding_key_compare(struct sway_binding *binding_a,
+bool binding_key_compare(struct sway_binding *binding_a,
 		struct sway_binding *binding_b) {
 	if (strcmp(binding_a->input, binding_b->input) != 0) {
 		return false;
@@ -635,6 +634,11 @@ void seat_execute_command(struct sway_seat *seat, struct sway_binding *binding) 
 		}
 	}
 
+	const bool no_animations = binding->flags & BINDING_NOANIMATIONS;
+	if (no_animations) {
+		transaction_disable_animations(true);
+	}
+
 	list_t *res_list = execute_command(binding->command, seat, con);
 	bool success = true;
 	for (int i = 0; i < res_list->length; ++i) {
@@ -651,11 +655,9 @@ void seat_execute_command(struct sway_seat *seat, struct sway_binding *binding) 
 		ipc_event_binding(binding);
 	}
 
-	struct sway_animation_config *animation_config = animation_get_config();
-	if (binding->flags & BINDING_NOANIMATIONS && animation_config->enabled) {
-		transaction_commit_dirty_disable_animations();
-	} else {
-		transaction_commit_dirty();
+	transaction_commit_dirty();
+	if (no_animations) {
+		transaction_disable_animations(false);
 	}
 }
 

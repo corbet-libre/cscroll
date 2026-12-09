@@ -52,7 +52,7 @@ static void pointer_constraint_destroy(struct wlr_pointer_constraint_v1 *constra
 
 	wlr_log(WLR_DEBUG, "destroying constraint %p", constraint);
 
-	wl_signal_emit_mutable(&constraint->events.destroy, constraint);
+	wl_signal_emit_mutable(&constraint->events.destroy, NULL);
 
 	assert(wl_list_empty(&constraint->events.set_region.listener_list));
 	assert(wl_list_empty(&constraint->events.destroy.listener_list));
@@ -270,8 +270,8 @@ static void pointer_constraint_create(struct wl_client *client,
 	if (region_resource) {
 		pixman_region32_copy(&constraint->current.region,
 			wlr_region_from_resource(region_resource));
-		update_region(constraint);
 	}
+	update_region(constraint);
 
 	constraint->surface_destroy.notify = handle_surface_destroy;
 	wl_signal_add(&surface->events.destroy, &constraint->surface_destroy);

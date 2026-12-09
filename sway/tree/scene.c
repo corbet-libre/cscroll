@@ -1,10 +1,12 @@
 #include "wlr/types/wlr_scene.h"
 #include "sway/tree/root.h"
+#include "sway/tree/scene.h"
 #include "sway/tree/layout.h"
 #include "sway/output.h"
+#include "sway/tree/virtual_output.h"
 #include "sway/tree/workspace.h"
 #include "sway/scene_descriptor.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "sway/layers.h"
 
 static bool scene_fullscreen_global_enabled() {
@@ -15,22 +17,73 @@ static bool scene_overview_workspaces_enabled() {
 	return layout_overview_workspaces_enabled();
 }
 
-static void *scene_node_get_workspace(struct wlr_scene_node *node);
+// We optimize scene graph traversal using data gathered from the nodes above
+// the current one. This is used to skip whole trees and avoid having to recurse
+// upwards to gather data for the current node
+static bool scene_node_at_tree(struct wlr_scene_tree *tree,
+		double lx, double ly, struct wlr_scene_node_at_data *data) {
+	struct wlr_scene_node *node = &tree->node;
+	if (scene_descriptor_try_get(node, SWAY_SCENE_DESC_NON_INTERACTIVE)) {
+		return false;
+	}
+	// A container that is being destroyed can still be in the scene graph so
+	// its fade out renders, but it is not part of the graph for input.
+	struct sway_container *con =
+		scene_descriptor_try_get(node, SWAY_SCENE_DESC_CONTAINER);
+	if (con && con->node.destroying) {
+		return false;
+	}
+	struct sway_view *view =
+		scene_descriptor_try_get(node, SWAY_SCENE_DESC_VIEW);
+	if (!view) {
+		struct sway_popup_desc *popup =
+			scene_descriptor_try_get(node, SWAY_SCENE_DESC_POPUP);
+		view = popup ? popup->view : NULL;
+	}
+	if (view && view->container && view->container->node.destroying) {
+		return false;
+	}
+
+	// Propagate the current node's info down
+	struct sway_scene_node_at_query *query = data->data;
+	const struct sway_scene_node_at_inherited inherited = query->inherited;
+	const struct wlr_scene_node_info *info = &node->info;
+	if (info->wlr_output) {
+		query->inherited.output = info->wlr_output;
+	}
+	if (info->workspace) {
+		query->inherited.workspace = info->workspace;
+	}
+	if (info->output_box.width > 0 && info->output_box.height > 0) {
+		query->inherited.output_box = &info->output_box;
+	}
+	if (wlr_scene_node_at_children(tree, lx, ly, data)) {
+		return true;
+	}
+	query->inherited = inherited;
+	return false;
+}
 
 static bool scene_node_at(struct wlr_scene_node *node, double lx, double ly,
 		struct wlr_scene_node_at_data *data) {
-	struct wlr_output *wlr_output = wlr_scene_node_info_get_output(node);
-	if (wlr_output) {
-		struct sway_output *output = output_for_coords(data->lx, data->ly);
-		if (output && wlr_output != output->wlr_output) {
+	if (node->type == WLR_SCENE_NODE_SHADOW) {
+		return false;
+	}
+	const struct sway_scene_node_at_query *query = data->data;
+	if (query->inherited.output && query->wlr_output &&
+			query->inherited.output != query->wlr_output) {
+		return false;
+	}
+	if (query->workspace) {
+		void *workspace = wlr_scene_node_info_get_workspace(node);
+		if (!workspace) {
+			workspace = query->inherited.workspace;
+		}
+		if (workspace && workspace != query->workspace) {
 			return false;
 		}
 	}
-	struct sway_workspace *workspace = scene_node_get_workspace(node);
-	if (workspace && data->data && workspace != data->data) {
-		return false;
-	}
-	struct wlr_box *box = wlr_scene_node_info_get_workspace_box(node);
+	const struct wlr_box *box = query->inherited.output_box;
 	if (box) {
 		if (data->lx < box->x || data->lx >= box->x + box->width ||
 			data->ly < box->y || data->ly >= box->y + box->height) {
@@ -52,9 +105,11 @@ static bool scene_node_at(struct wlr_scene_node *node, double lx, double ly,
 			struct sway_view *view = view_from_wlr_surface(scene_surface->surface);
 			if (view) {
 				total_scale = view_get_total_scale(view);
-				if (total_scale <= 0.0) {
-					total_scale = 1.0;
-				}
+			} else {
+				total_scale = view_get_surface_content_scale(scene_surface->surface);
+			}
+			if (total_scale <= 0.0) {
+				total_scale = 1.0;
 			}
 		}
 
@@ -89,8 +144,6 @@ static bool scene_node_at(struct wlr_scene_node *node, double lx, double ly,
 				return false;
 			}
 		}
-	} else if (node->type == WLR_SCENE_NODE_SHADOW) {
-		return false;
 	}
 
 	data->rx = rx;
@@ -104,15 +157,17 @@ static void *scene_node_get_workspace(struct wlr_scene_node *node) {
 	if (node->type == WLR_SCENE_NODE_TREE) {
 		tree = wlr_scene_tree_from_node(node);
 	} else {
-		if (node->info.workspace != NULL) {
-			return node->info.workspace;
+		void *workspace =wlr_scene_node_info_get_workspace(node);
+		if (workspace != NULL) {
+			return workspace;
 		}
 		tree = node->parent;
 	}
 
 	while (tree != NULL) {
-		if (tree->node.info.workspace != NULL) {
-			return tree->node.info.workspace;
+		void *workspace =wlr_scene_node_info_get_workspace(&tree->node);
+		if (workspace != NULL) {
+			return workspace;
 		}
 		tree = tree->node.parent;
 	}
@@ -127,6 +182,12 @@ static bool scene_workspace_data(struct wlr_scene_node *node, struct wlr_scene_w
 		data->width = workspace->jump.width;
 		data->height = workspace->jump.height;
 		data->scale = workspace->jump.scale;
+		struct wlr_box *area = workspace_get_output_area(workspace);
+		data->wx = area ? area->x - workspace->output->lx : 0;
+		data->wy = area ? area->y - workspace->output->ly : 0;
+		if (!virtual_output_is_visible(workspace->virtual_output)) {
+			data->width = data->height = 0;
+		}
 		return true;
 	}
 	return false;
@@ -151,7 +212,8 @@ static bool scene_view_data(struct wlr_surface *surface, struct wlr_scene_view_d
 		}
 		return true;
 	} else {
-		data->total_scale = data->wscale = data->hscale = 1.0;
+		data->total_scale = view_get_surface_content_scale(surface);
+		data->wscale = data->hscale = 1.0;
 	}
 	return false;
 }
@@ -204,45 +266,44 @@ static bool scene_node_get_parent_total_scale(struct wlr_scene_node *node, doubl
 }
 
 static double scene_view_content_scale(struct wlr_surface *surface) {
-	struct sway_view *view = view_from_wlr_surface(surface);
-	if (view) {
-		double scale = view_get_content_scale(view);
-		if (scale < 0.0) {
-			scale = 1.0;
-		}
-		return scale;
-	} else {
-		return 1.0;
-	}
+	return view_get_surface_content_scale(surface);
 }
 
 static bool scene_layer_surface_data(struct wlr_layer_surface_v1 *layer_surface,
 		struct wlr_scene_layer_surface_data *data) {
 	struct sway_layer_surface *surface = layer_surface->data;
-	if (surface && animation_animating()) {
-		data->x = surface->animation.xt;
-		data->y = surface->animation.yt;
-		data->width = surface->animation.wt;
-		data->height = surface->animation.ht;
-		return true;
-	} else {
-		data->x = surface->pending.x;
-		data->y = surface->pending.y;
-		data->width = surface->pending.width;
-		data->height = surface->pending.height;
+	if (!surface) {
+		data->x = data->y = 0.0;
+		data->width = layer_surface->current.desired_width;
+		data->height = layer_surface->current.desired_height;
 		return false;
 	}
+	if (surface->animation.w.animating || surface->animation.h.animating) {
+		data->x = surface->animation.x.value;
+		data->y = surface->animation.y.value;
+		data->width = surface->animation.w.value;
+		data->height = surface->animation.h.value;
+		return true;
+	}
+	data->x = surface->pending.x;
+	data->y = surface->pending.y;
+	data->width = surface->pending.width;
+	data->height = surface->pending.height;
+	return false;
 }
 
 static void animate(struct wlr_output *output) {
-	if (animation_animating_output(output)) {
-		animation_animate(output);
-	}
+	animation_animate(output);
+}
+
+static bool output_needs_frame(struct wlr_output *output) {
+	return animation_animating_output(output);
 }
 
 const struct wlr_scene_callbacks scroll_scene_cbs = {
 	.fullscreen_global_enabled = scene_fullscreen_global_enabled,
 	.overview_workspaces_enabled = scene_overview_workspaces_enabled,
+	.node_at_tree = scene_node_at_tree,
 	.node_at = scene_node_at,
 	.workspace_data = scene_workspace_data,
 	.view_data = scene_view_data,
@@ -250,4 +311,5 @@ const struct wlr_scene_callbacks scroll_scene_cbs = {
 	.view_content_scale = scene_view_content_scale,
 	.layer_surface_data = scene_layer_surface_data,
 	.animate = animate,
+	.output_needs_frame = output_needs_frame,
 };

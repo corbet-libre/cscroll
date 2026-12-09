@@ -16,6 +16,7 @@
 #include "sway/tree/container.h"
 #include "sway/tree/view.h"
 #include "sway/tree/workspace.h"
+#include "sway/tree/virtual_output.h"
 #include "sway/tree/space.h"
 #include "sway/output.h"
 #include "sway/input/input-manager.h"
@@ -343,6 +344,40 @@ static void ipc_json_describe_enabled_output(struct sway_output *output,
 	struct wlr_output *wlr_output = output->wlr_output;
 	json_object_object_add(object, "non_desktop", json_object_new_boolean(false));
 	json_object_object_add(object, "active", json_object_new_boolean(true));
+	json_object_object_add(object, "maximize_virtual_output",
+			json_object_new_boolean(output->maximize_virtual_output));
+	if (output->virtual_outputs) {
+		json_object *virtual_outputs = json_object_new_array();
+		struct sway_virtual_output *active =
+			output_virtual_outputs_get_active(output);
+		for (int i = 0; i < output->virtual_outputs->length; ++i) {
+			struct sway_virtual_output *vo =
+				output->virtual_outputs->items[i];
+			if (vo->children[0]) {
+				continue;
+			}
+			json_object *vo_object = json_object_new_object();
+			json_object_object_add(vo_object, "name",
+					json_object_new_string(vo->name));
+			json_object_object_add(vo_object, "visible",
+					json_object_new_boolean(virtual_output_is_visible(vo)));
+			json_object_object_add(vo_object, "active",
+					json_object_new_boolean(vo == active));
+			json_object_object_add(vo_object, "rect",
+					ipc_json_create_rect(&vo->output_area));
+			json_object_object_add(vo_object, "split_rect",
+					ipc_json_create_rect(&vo->split_area));
+			json_object *workspaces = json_object_new_array();
+			for (int j = 0; j < vo->workspaces->length; ++j) {
+				struct sway_workspace *ws = vo->workspaces->items[j];
+				json_object_array_add(workspaces,
+						json_object_new_string(ws->name));
+			}
+			json_object_object_add(vo_object, "workspaces", workspaces);
+			json_object_array_add(virtual_outputs, vo_object);
+		}
+		json_object_object_add(object, "virtual_outputs", virtual_outputs);
+	}
 	json_object_object_add(object, "dpms",
 			json_object_new_boolean(wlr_output->enabled));
 	json_object_object_add(object, "power",
@@ -521,6 +556,12 @@ static void ipc_json_describe_workspace(struct sway_workspace *workspace,
 	json_object_object_add(object, "fullscreen_mode", json_object_new_int(1));
 	json_object_object_add(object, "output", workspace->output ?
 			json_object_new_string(workspace->output->wlr_output->name) : NULL);
+	json_object_object_add(object, "virtual_output",
+			workspace->virtual_output && workspace->virtual_output->name ?
+			json_object_new_string(workspace->virtual_output->name) : NULL);
+	json_object_object_add(object, "virtual_output_visible",
+			json_object_new_boolean(
+				virtual_output_is_visible(workspace->virtual_output)));
 	json_object_object_add(object, "urgent",
 			json_object_new_boolean(workspace->urgent));
 	json_object_object_add(object, "representation", workspace->representation ?
@@ -555,8 +596,12 @@ static void get_deco_rect(struct sway_container *c, struct wlr_box *deco_rect) {
 		deco_rect->x = c->pending.x - c->pending.parent->pending.x;
 		deco_rect->y = c->pending.y - c->pending.parent->pending.y;
 	} else {
-		deco_rect->x = c->pending.x - c->pending.workspace->x;
-		deco_rect->y = c->pending.y - c->pending.workspace->y;
+		struct sway_layout_transform transform;
+		layout_transform_container_get(c, false, &transform);
+		deco_rect->x = round(layout_transform_x(&transform, c->pending.x)) -
+			c->pending.workspace->x;
+		deco_rect->y = round(layout_transform_y(&transform, c->pending.y)) -
+			c->pending.workspace->y;
 	}
 	deco_rect->width = c->pending.width;
 	deco_rect->height = container_titlebar_height();
@@ -573,10 +618,15 @@ static void ipc_json_describe_view(struct sway_container *c, json_object *object
 		c->view->ext_foreign_toplevel ?
 			json_object_new_string(c->view->ext_foreign_toplevel->identifier) : NULL);
 
-	bool visible = view_is_visible(c->view);
+	// Make sure the workspace switch animation doesn't interfere
+	struct sway_workspace *ws = c->pending.workspace;
+	bool settled = !ws || container_is_sticky_or_child(c) ||
+		workspace_is_visible_settled(ws);
+
+	bool visible = settled && view_is_visible(c->view);
 	json_object_object_add(object, "visible", json_object_new_boolean(visible));
 
-	bool fully_visible = view_is_fully_visible(c->view);
+	bool fully_visible = settled && view_is_fully_visible(c->view);
 	json_object_object_add(object, "fully_visible", json_object_new_boolean(fully_visible));
 
 	bool has_titlebar = c->title_bar.tree->node.enabled;
@@ -808,6 +858,10 @@ json_object *ipc_json_describe_node(struct sway_node *node) {
 	node_get_box(node, &box);
 	if (node->type == N_CONTAINER) {
 		struct sway_container *con = node->sway_container;
+		struct sway_layout_transform transform;
+		layout_transform_container_get(con, false, &transform);
+		box.x = round(layout_transform_x(&transform, box.x));
+		box.y = round(layout_transform_y(&transform, box.y));
 		bool has_titlebar = con->title_bar.tree->node.enabled;
 		if (has_titlebar) {
 			struct wlr_box deco_rect = {0, 0, 0, 0};
@@ -1088,6 +1142,11 @@ static json_object *describe_libinput_device(struct libinput_device *device) {
 		case LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN:
 			scroll_method = "on_button_down";
 			break;
+#if HAVE_LIBINPUT_CONFIG_SCROLL_CIRCULAR
+		case LIBINPUT_CONFIG_SCROLL_CIRCULAR:
+			scroll_method = "circular";
+			break;
+#endif
 		}
 		json_object_object_add(object, "scroll_method",
 				json_object_new_string(scroll_method));
@@ -1574,6 +1633,10 @@ json_object *ipc_json_describe_scroller(struct sway_workspace *workspace) {
 	enum sway_layout_reorder reorder = layout_modifiers_get_reorder(workspace);
 	json_object_object_add(object, "reorder",
 		json_object_new_string(reorder == REORDER_AUTO ? "auto" : "lazy"));
+	bool floating = layout_modifiers_get_floating(workspace);
+	json_object_object_add(object, "floating", json_object_new_boolean(floating));
+	bool infinite = layout_modifiers_get_infinite(workspace);
+	json_object_object_add(object, "infinite", json_object_new_boolean(infinite));
 
 	return object;
 }
@@ -1589,38 +1652,61 @@ json_object *ipc_json_describe_trails() {
 }
 
 
-static json_object *ipc_json_describe_space_container(struct sway_space_container *space_container) {
+static json_object *ipc_json_describe_space_view(struct sway_space_view *space_view) {
 	json_object *object = json_object_new_object();
+	struct sway_view *view = space_view->view;
+	struct sway_container *container = view ? view->container : NULL;
+	// The view is NULL if it was unmapped after the space was saved
+	json_object_object_add(object, "con_id",
+		container ? json_object_new_int64(container->node.id) : NULL);
+	if (view) {
+		const char *identifier = view_get_class(view);
+		if (!identifier) {
+			const char *app_id = view_get_app_id(view);
+			json_object_object_add(object, "app_id", app_id ? json_object_new_string(app_id) : NULL);
+		} else {
+			json_object_object_add(object, "class", json_object_new_string(identifier));
+		}
+		const char *title = view_get_title(view);
+		if (title) {
+			json_object_object_add(object, "title", json_object_new_string(title));
+		}
+	}
+	json_object_object_add(object, "content_scale",
+		json_object_new_double(space_view->content_scale));
+	return object;
+}
+
+static json_object *ipc_json_describe_space_container(struct sway_space *space,
+		struct sway_space_container *parent,
+		struct sway_space_container *space_container) {
+	json_object *object = json_object_new_object();
+	json_object_object_add(object, "layout",
+		json_object_new_string(ipc_json_layout_description(space_container->layout)));
+	json_object_object_add(object, "x", json_object_new_double(space_container->x));
+	json_object_object_add(object, "y", json_object_new_double(space_container->y));
+	json_object_object_add(object, "width", json_object_new_double(space_container->width));
+	json_object_object_add(object, "height", json_object_new_double(space_container->height));
+	json_object_object_add(object, "width_fraction",
+		json_object_new_double(space_container->width_fraction));
+	json_object_object_add(object, "height_fraction",
+		json_object_new_double(space_container->height_fraction));
+	json_object_object_add(object, "focused",
+		json_object_new_boolean(space_container == space->focused));
+	json_object_object_add(object, "focused_inactive",
+		json_object_new_boolean(parent && parent->focused_inactive == space_container));
 	if (space_container->children) {
 		json_object *json_containers = json_object_new_array();
 		for (int i = 0; i < space_container->children->length; ++i) {
 			struct sway_space_container *child = space_container->children->items[i];
-			json_object_array_add(json_containers, ipc_json_describe_space_container(child));
+			json_object_array_add(json_containers,
+				ipc_json_describe_space_container(space, space_container, child));
 		}
 		json_object_object_add(object, "children", json_containers);
 	}
 	if (space_container->view) {
-		struct sway_view *view = space_container->view->view;
-		if (view) {
-			struct sway_container *container = view->container;
-			if (container) {
-				json_object *json_view = json_object_new_object();
-				json_object_object_add(json_view, "con_id", json_object_new_int64(container->node.id));
-
-				const char *identifier = view_get_class(view);
-				if (!identifier) {
-					const char *app_id = view_get_app_id(view);
-					json_object_object_add(json_view, "app_id",	app_id ? json_object_new_string(app_id) : NULL);
-				} else {
-					json_object_object_add(json_view, "class", json_object_new_string(identifier));
-				}
-				const char *title = view_get_title(view);
-				if (title) {
-					json_object_object_add(json_view, "title", json_object_new_string(title));
-				}
-				json_object_object_add(object, "view", json_view);
-			}
-		}
+		json_object_object_add(object, "view",
+			ipc_json_describe_space_view(space_container->view));
 	}
 
 	return object;
@@ -1630,18 +1716,22 @@ json_object *ipc_json_describe_space(struct sway_space *space) {
 	json_object *object = json_object_new_object();
 
 	json_object_object_add(object, "name", json_object_new_string(space->name));
+	json_object_object_add(object, "layout",
+		json_object_new_string(ipc_json_layout_description(space->layout)));
 
 	json_object *json_tiling_containers = json_object_new_array();
 	for (int i = 0; i < space->tiling->length; ++i) {
 		struct sway_space_container *container = space->tiling->items[i];
-		json_object_array_add(json_tiling_containers, ipc_json_describe_space_container(container));
+		json_object_array_add(json_tiling_containers,
+			ipc_json_describe_space_container(space, NULL, container));
 	}
 	json_object_object_add(object, "tiling", json_tiling_containers);
 
 	json_object *json_floating_containers = json_object_new_array();
 	for (int i = 0; i < space->floating->length; ++i) {
 		struct sway_space_container *container = space->floating->items[i];
-		json_object_array_add(json_floating_containers, ipc_json_describe_space_container(container));
+		json_object_array_add(json_floating_containers,
+			ipc_json_describe_space_container(space, NULL, container));
 	}
 	json_object_object_add(object, "floating", json_floating_containers);
 
@@ -1804,40 +1894,78 @@ json_object *ipc_json_describe_binding(struct sway_binding *binding) {
 	return json_binding;
 }
 
+static bool key_binding_overridden(list_t *sources, int count,
+		struct sway_binding *binding) {
+	for (int m = 0; m < count; m++) {
+		struct sway_mode *mode = sources->items[m];
+		list_t *lists[] = { mode->keysym_bindings, mode->keycode_bindings,
+			mode->mouse_bindings };
+		for (int l = 0; l < 3; l++) {
+			for (int i = 0; i < lists[l]->length; i++) {
+				if (binding_key_compare(lists[l]->items[i], binding)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+static bool switch_binding_overridden(list_t *sources, int count,
+		struct sway_switch_binding *binding) {
+	for (int m = 0; m < count; m++) {
+		struct sway_mode *mode = sources->items[m];
+		for (int i = 0; i < mode->switch_bindings->length; i++) {
+			if (binding_switch_compare(mode->switch_bindings->items[i], binding)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static void add_mode_binding(json_object *bindings, json_object *json_binding,
+		struct sway_mode *mode) {
+	if (json_binding) {
+		json_object_object_add(json_binding, "mode",
+				json_object_new_string(mode->name));
+		json_object_array_add(bindings, json_binding);
+	}
+}
+
 json_object *ipc_json_describe_binding_mode(struct sway_mode *mode) {
 	json_object *json_mode = json_object_new_object();
 	json_object_object_add(json_mode, "mode", json_object_new_string(mode->name));
 
+	json_object *imports = json_object_new_array();
+	for (int i = 0; i < mode->imports->length; i++) {
+		json_object_array_add(imports,
+				json_object_new_string(mode->imports->items[i]));
+	}
+	json_object_object_add(json_mode, "imports", imports);
+
+	// The bindings of the mode, then those of the modes it imports
+	list_t *sources = mode->sources;
 	json_object *bindings = json_object_new_array();
-	for (int i = 0; i < mode->keysym_bindings->length; i++) {
-		struct sway_binding *binding = mode->keysym_bindings->items[i];
-		json_object *json_binding = ipc_json_describe_binding(binding);
-		if (json_binding) {
-			json_object_array_add(bindings, json_binding);
+	for (int m = 0; m < sources->length; m++) {
+		struct sway_mode *source = sources->items[m];
+		list_t *lists[] = { source->keysym_bindings, source->keycode_bindings,
+			source->mouse_bindings };
+		for (int l = 0; l < 3; l++) {
+			for (int i = 0; i < lists[l]->length; i++) {
+				struct sway_binding *binding = lists[l]->items[i];
+				if (!key_binding_overridden(sources, m, binding)) {
+					add_mode_binding(bindings,
+							ipc_json_describe_binding(binding), source);
+				}
+			}
 		}
-	}
-
-	for (int i = 0; i < mode->keycode_bindings->length; i++) {
-		struct sway_binding *binding = mode->keycode_bindings->items[i];
-		json_object *json_binding = ipc_json_describe_binding(binding);
-		if (json_binding) {
-			json_object_array_add(bindings, json_binding);
-		}
-	}
-
-	for (int i = 0; i < mode->mouse_bindings->length; i++) {
-		struct sway_binding *binding = mode->mouse_bindings->items[i];
-		json_object *json_binding = ipc_json_describe_binding(binding);
-		if (json_binding) {
-			json_object_array_add(bindings, json_binding);
-		}
-	}
-
-	for (int i = 0; i < mode->switch_bindings->length; i++) {
-		struct sway_switch_binding *binding = mode->switch_bindings->items[i];
-		json_object *json_binding = ipc_json_describe_switch_binding(binding);
-		if (json_binding) {
-			json_object_array_add(bindings, json_binding);
+		for (int i = 0; i < source->switch_bindings->length; i++) {
+			struct sway_switch_binding *binding = source->switch_bindings->items[i];
+			if (!switch_binding_overridden(sources, m, binding)) {
+				add_mode_binding(bindings,
+						ipc_json_describe_switch_binding(binding), source);
+			}
 		}
 	}
 

@@ -18,9 +18,10 @@
 #include "sway/output.h"
 #include "sway/server.h"
 #include "sway/tree/arrange.h"
+#include "sway/tree/layout.h"
 #include "sway/tree/node.h"
 #include "sway/tree/workspace.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 
 struct wlr_layer_surface_v1 *toplevel_layer_surface_from_surface(
 		struct wlr_surface *surface) {
@@ -98,6 +99,8 @@ void arrange_layers(struct sway_output *output) {
 		sway_log(SWAY_DEBUG, "Usable area changed, rearranging output");
 		output->usable_area = usable_area;
 		arrange_output(output);
+		// Recompute workspaces overview if it was enabled
+		layout_overview_workspaces_recompute_scale();
 	} else {
 		arrange_popups(root->layers.popup);
 	}
@@ -157,6 +160,34 @@ static struct wlr_scene_tree *sway_layer_get_scene(struct sway_output *output,
 	return NULL;
 }
 
+static void layer_surface_init_animation_variables(struct sway_layer_surface *surface) {
+	animated_variable_init(&surface->animation.x, server.animation_manager, 0.0, ANIMATED_VARIABLE_POSITION);
+	animated_variable_init(&surface->animation.y, server.animation_manager, 0.0, ANIMATED_VARIABLE_POSITION);
+	animated_variable_init(&surface->animation.w, server.animation_manager, 0.0, ANIMATED_VARIABLE_SIZE);
+	animated_variable_init(&surface->animation.h, server.animation_manager, 0.0, ANIMATED_VARIABLE_SIZE);
+}
+
+static void layer_surface_release_animation_variables(struct sway_layer_surface *surface) {
+	animated_variable_release(&surface->animation.x);
+	animated_variable_release(&surface->animation.y);
+	animated_variable_release(&surface->animation.w);
+	animated_variable_release(&surface->animation.h);
+}
+
+static void layer_popup_init_animation_variables(struct sway_layer_popup *popup) {
+	animated_variable_init(&popup->animation.x, server.animation_manager, 0.0, ANIMATED_VARIABLE_POSITION);
+	animated_variable_init(&popup->animation.y, server.animation_manager, 0.0, ANIMATED_VARIABLE_POSITION);
+	animated_variable_init(&popup->animation.w, server.animation_manager, 0.0, ANIMATED_VARIABLE_SIZE);
+	animated_variable_init(&popup->animation.h, server.animation_manager, 0.0, ANIMATED_VARIABLE_SIZE);
+}
+
+static void layer_popup_release_animation_variables(struct sway_layer_popup *popup) {
+	animated_variable_release(&popup->animation.x);
+	animated_variable_release(&popup->animation.y);
+	animated_variable_release(&popup->animation.w);
+	animated_variable_release(&popup->animation.h);
+}
+
 static struct sway_layer_surface *sway_layer_surface_create(
 		struct wlr_scene_layer_surface_v1 *scene) {
 	struct sway_layer_surface *surface = calloc(1, sizeof(*surface));
@@ -165,10 +196,12 @@ static struct sway_layer_surface *sway_layer_surface_create(
 		return NULL;
 	}
 	node_init(&surface->node, N_LAYER_SURFACE, surface);
+	layer_surface_init_animation_variables(surface);
 
 	struct wlr_scene_tree *popups = wlr_scene_tree_create(root->layers.popup);
 	if (!popups) {
 		sway_log(SWAY_ERROR, "Could not allocate a scene_layer popup node");
+		node_map_remove(&surface->node);
 		free(surface);
 		return NULL;
 	}
@@ -179,6 +212,7 @@ static struct sway_layer_surface *sway_layer_surface_create(
 			SWAY_SCENE_DESC_POPUP, &surface->desc)) {
 		sway_log(SWAY_ERROR, "Failed to allocate a popup scene descriptor");
 		wlr_scene_node_destroy(&popups->node);
+		node_map_remove(&surface->node);
 		free(surface);
 		return NULL;
 	}
@@ -222,13 +256,37 @@ static struct sway_layer_surface *find_mapped_layer_by_client(
 	return NULL;
 }
 
+// Now that Layer shell nodes are included in transactions so they can be
+// animated, we need to make sure their node is not freed until their transaction
+// is destroyed.or they are no longer referenced.
+static bool layer_node_dereference(struct sway_node *node) {
+	// It may still be waiting to be included in the next transaction.
+	if (node->dirty) {
+		int idx = list_find(server.dirty_nodes, node);
+		if (idx >= 0) {
+			list_del(server.dirty_nodes, idx);
+		}
+		node->dirty = false;
+	}
+	node->destroying = true;
+	return node->refs == 0;
+}
+
+void layer_surface_destroy(struct sway_layer_surface *surface) {
+	if (!sway_assert(surface->node.destroying,
+				"Tried to free layer surface which wasn't marked as destroying")) {
+		return;
+	}
+	if (!sway_assert(surface->node.refs == 0, "Tried to free layer surface "
+				"which is still referenced")) {
+		return;
+	}
+	free(surface);
+}
+
 static void handle_node_destroy(struct wl_listener *listener, void *data) {
 	struct sway_layer_surface *layer =
 		wl_container_of(listener, layer, node_destroy);
-	// Transactions (including the current animation) retain this allocation
-	// after its protocol and scene objects have gone away.
-	node_set_dirty(&layer->node);
-	layer->node.destroying = true;
 
 	// destroy the scene descriptor straight away if it exists, otherwise
 	// we will try to reflow still considering the destroyed node.
@@ -247,6 +305,11 @@ static void handle_node_destroy(struct wl_listener *listener, void *data) {
 		}
 	}
 
+	if (layer->output) {
+		arrange_layers(layer->output);
+		transaction_commit_dirty();
+	}
+
 	wlr_scene_node_destroy(&layer->popups->node);
 	list_free(layer->layer_popups);
 
@@ -259,12 +322,11 @@ static void handle_node_destroy(struct wl_listener *listener, void *data) {
 	layer->layer_surface->data = NULL;
 
 	wl_list_remove(&layer->link);
+	layer_surface_release_animation_variables(layer);
 	node_map_remove(&layer->node);
-	if (layer->output) {
-		arrange_layers(layer->output);
+	if (layer_node_dereference(&layer->node)) {
+		free(layer);
 	}
-	// Commit only after cleanup: this can release the last transaction reference.
-	transaction_commit_dirty();
 }
 
 static void handle_surface_commit(struct wl_listener *listener, void *data) {
@@ -286,7 +348,7 @@ static void handle_surface_commit(struct wl_listener *listener, void *data) {
 			surface->pending.width = layer_surface->current.desired_width;
 			surface->pending.height = layer_surface->current.desired_height;
 			node_set_dirty(&surface->node);
-			animation_set_type(ANIMATION_LAYER_SHELL);
+			transaction_set_animation(ANIMATION_LAYER_SHELL);
 		}
 		arrange_layers(surface->output);
 		if (committed != (committed & WLR_LAYER_SURFACE_V1_STATE_KEYBOARD_INTERACTIVITY) ||
@@ -336,33 +398,36 @@ static void handle_unmap(struct wl_listener *listener, void *data) {
 	cursor_rebase_all();
 }
 
-static void popup_handle_node_destroy(struct wl_listener *listener, void *data) {
+static void popup_handle_destroy(struct wl_listener *listener, void *data) {
 	struct sway_layer_popup *popup =
-		wl_container_of(listener, popup, node_destroy);
+		wl_container_of(listener, popup, destroy);
 	struct sway_layer_surface *surface = popup->toplevel;
-	node_set_dirty(&popup->node);
-	popup->node.destroying = true;
 	int idx = list_find(surface->layer_popups, popup);
 	if (idx >= 0) {
 		list_del(surface->layer_popups, idx);
 	}
 
 	wl_list_remove(&popup->destroy.link);
-	wl_list_remove(&popup->node_destroy.link);
 	wl_list_remove(&popup->new_popup.link);
 	wl_list_remove(&popup->commit.link);
 	wl_list_remove(&popup->reposition.link);
+	layer_popup_release_animation_variables(popup);
 	node_map_remove(&popup->node);
-	// A parent layer commits once its entire popup tree has been detached.
-	if (!surface->node.destroying) {
-		transaction_commit_dirty();
+	if (layer_node_dereference(&popup->node)) {
+		free(popup);
 	}
 }
 
-static void popup_handle_destroy(struct wl_listener *listener, void *data) {
-	struct sway_layer_popup *popup =
-		wl_container_of(listener, popup, destroy);
-	wlr_scene_node_destroy(&popup->scene->node);
+void layer_popup_destroy(struct sway_layer_popup *popup) {
+	if (!sway_assert(popup->node.destroying,
+				"Tried to free layer popup which wasn't marked as destroying")) {
+		return;
+	}
+	if (!sway_assert(popup->node.refs == 0, "Tried to free layer popup "
+				"which is still referenced")) {
+		return;
+	}
+	free(popup);
 }
 
 static void popup_unconstrain(struct sway_layer_popup *popup) {
@@ -405,7 +470,7 @@ static void popup_handle_commit(struct wl_listener *listener, void *data) {
 			popup->pending.height = popup->wlr_popup->pending.geometry.height;
 
 			node_set_dirty(&popup->node);
-			animation_set_type(ANIMATION_LAYER_SHELL);
+			transaction_set_animation(ANIMATION_LAYER_SHELL);
 			transaction_commit_dirty();
 		}
 	}
@@ -425,6 +490,7 @@ static struct sway_layer_popup *create_popup(struct wlr_xdg_popup *wlr_popup,
 		return NULL;
 	}
 	node_init(&popup->node, N_LAYER_POPUP, popup);
+	layer_popup_init_animation_variables(popup);
 
 	popup->toplevel = toplevel;
 	popup->wlr_popup = wlr_popup;
@@ -439,8 +505,6 @@ static struct sway_layer_popup *create_popup(struct wlr_xdg_popup *wlr_popup,
 
 	popup->destroy.notify = popup_handle_destroy;
 	wl_signal_add(&wlr_popup->events.destroy, &popup->destroy);
-	popup->node_destroy.notify = popup_handle_node_destroy;
-	wl_signal_add(&popup->scene->node.events.destroy, &popup->node_destroy);
 	popup->new_popup.notify = popup_handle_new_popup;
 	wl_signal_add(&wlr_popup->base->events.new_popup, &popup->new_popup);
 	popup->commit.notify = popup_handle_commit;

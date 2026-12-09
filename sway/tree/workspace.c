@@ -15,11 +15,13 @@
 #include "sway/server.h"
 #include "sway/tree/arrange.h"
 #include "sway/tree/container.h"
+#include "sway/tree/filter.h"
 #include "sway/tree/node.h"
+#include "sway/tree/virtual_output.h"
 #include "sway/tree/view.h"
 #include "sway/tree/workspace.h"
 #include "sway/desktop/transaction.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "list.h"
 #include "sway/log.h"
 #include "util.h"
@@ -151,17 +153,36 @@ struct workspace_config *workspace_find_config(const char *ws_name) {
 	return NULL;
 }
 
+// Returns the first available output of a list of names, and if it is a virtual
+// output, returns it in vo, too
+static struct sway_output *first_available_output(list_t *names,
+		struct sway_virtual_output **vo) {
+	*vo = NULL;
+	for (int i = 0; i < names->length; i++) {
+		const char *name = names->items[i];
+		*vo = virtual_output_by_name(name);
+		struct sway_output *output =
+			*vo ? (*vo)->output : output_by_name_or_id(name);
+		if (output) {
+			return output;
+		}
+	}
+	return NULL;
+}
+
+struct sway_output *workspace_get_assigned_output(const char *ws_name,
+		struct sway_virtual_output **vo) {
+	*vo = NULL;
+	struct workspace_config *wsc = workspace_find_config(ws_name);
+	return wsc ? first_available_output(wsc->outputs, vo) : NULL;
+}
+
 struct sway_output *workspace_get_initial_output(const char *name) {
 	// Check workspace configs for a workspace<->output pair
-	struct workspace_config *wsc = workspace_find_config(name);
-	if (wsc) {
-		for (int i = 0; i < wsc->outputs->length; i++) {
-			struct sway_output *output =
-				output_by_name_or_id(wsc->outputs->items[i]);
-			if (output) {
-				return output;
-			}
-		}
+	struct sway_virtual_output *vo;
+	struct sway_output *output = workspace_get_assigned_output(name, &vo);
+	if (output) {
+		return output;
 	}
 	// Otherwise try to put it on the focused output
 	struct sway_seat *seat = input_manager_current_seat();
@@ -179,12 +200,22 @@ struct sway_workspace *workspace_create(struct sway_output *output,
 		const char *name) {
 	sway_assert(name, "NULL name given to workspace_create");
 
+	struct sway_virtual_output *vo = NULL;
 	if (output == NULL) {
-		output = workspace_get_initial_output(name);
+		output = workspace_get_assigned_output(name, &vo);
+		if (!output) {
+			output = workspace_get_initial_output(name);
+		}
 	}
+	// A new workspace of an output goes to its active virtual output
+	return workspace_create_in_virtual_output(
+			vo ? vo : output_virtual_outputs_get_active(output), name);
+}
 
-	sway_log(SWAY_DEBUG, "Adding workspace %s for output %s", name,
-			output->wlr_output->name);
+struct sway_workspace *workspace_create_in_virtual_output(
+		struct sway_virtual_output *vo, const char *name) {
+	struct sway_output *output = vo->output;
+	sway_log(SWAY_DEBUG, "Adding workspace %s for output %s", name, vo->name);
 
 	struct sway_workspace *ws = calloc(1, sizeof(struct sway_workspace));
 	if (!ws) {
@@ -202,6 +233,10 @@ struct sway_workspace *workspace_create(struct sway_output *output,
 	ws->ext_workspace->data = ws;
 
 	node_init(&ws->node, N_WORKSPACE, ws);
+	animated_variable_init(&ws->animation.s, server.animation_manager, 1.0, ANIMATED_VARIABLE_NONE);
+	animated_variable_init(&ws->animation.off, server.animation_manager, 0.0, ANIMATED_VARIABLE_NONE);
+	animated_variable_init(&ws->animation.pan_x, server.animation_manager, 0.0, ANIMATED_VARIABLE_POSITION);
+	animated_variable_init(&ws->animation.pan_y, server.animation_manager, 0.0, ANIMATED_VARIABLE_POSITION);
 
 	bool failed = false;
 	ws->layers.tiling = alloc_scene_tree(root->staging, &failed);
@@ -215,6 +250,7 @@ struct sway_workspace *workspace_create(struct sway_output *output,
 		wlr_scene_node_destroy(&ws->jump.text_tree->node);
 		wlr_scene_node_destroy(&ws->jump.name_tree->node);
 		wlr_ext_workspace_handle_v1_destroy(ws->ext_workspace);
+		node_map_remove(&ws->node);
 		free(ws);
 		return NULL;
 	}
@@ -258,6 +294,7 @@ struct sway_workspace *workspace_create(struct sway_output *output,
 	// If not already added, add the output to the lowest priority
 	workspace_output_add_priority(ws, output);
 
+	virtual_output_attach_workspace(vo, ws);
 	output_add_workspace(output, ws);
 	output_sort_workspaces(output);
 
@@ -276,11 +313,11 @@ struct sway_workspace *workspace_create(struct sway_output *output,
 			ws->output->ext_workspace_group);
 	}
 	wlr_ext_workspace_handle_v1_set_active(ws->ext_workspace,
-		workspace_is_visible(ws));
+		workspace_is_visible_settled(ws));
+	layout_init(ws);
 	ipc_event_workspace(NULL, ws, "init");
 	wl_signal_emit_mutable(&root->events.new_node, &ws->node);
-
-	layout_init(ws);
+	ipc_event_scroller("new", ws);
 
 	if (layout_overview_workspaces_enabled()) {
 		// Re-do workspaces overview when creating a new workspace
@@ -298,11 +335,16 @@ void workspace_destroy(struct sway_workspace *workspace) {
 				"Tried to free workspace which wasn't marked as destroying")) {
 		return;
 	}
-	if (!sway_assert(workspace->node.ntxnrefs == 0, "Tried to free workspace "
-				"which is still referenced by transactions")) {
+	if (!sway_assert(workspace->node.refs == 0, "Tried to free workspace "
+				"which is still referenced")) {
 		return;
 	}
+	animated_variable_release(&workspace->animation.s);
+	animated_variable_release(&workspace->animation.off);
+	animated_variable_release(&workspace->animation.pan_x);
+	animated_variable_release(&workspace->animation.pan_y);
 	node_map_remove(&workspace->node);
+	wlr_scene_node_info_reset_workspace(&root->root_scene->tree.node, workspace);
 
 	scene_node_disown_children(workspace->layers.tiling);
 	scene_node_disown_children(workspace->layers.fullscreen);
@@ -324,6 +366,9 @@ void workspace_destroy(struct sway_workspace *workspace) {
 }
 
 void workspace_begin_destroy(struct sway_workspace *workspace) {
+	if (workspace->node.destroying) {
+		return;
+	}
 	sway_log(SWAY_DEBUG, "Destroying workspace '%s'", workspace->name);
 	ipc_event_workspace(NULL, workspace, "empty"); // intentional
 	wl_signal_emit_mutable(&workspace->node.events.destroy, &workspace->node);
@@ -351,15 +396,8 @@ void workspace_consider_destroy(struct sway_workspace *ws) {
 		return;
 	}
 
-	struct sway_workspace *sibling = NULL;
-	if (ws->split.split != WORKSPACE_SPLIT_NONE) {
-		sibling = ws->split.sibling;
-		if (sibling->tiling->length || sibling->floating->length) {
-			return;
-		}
-		if (sibling->output && output_get_active_workspace(sibling->output) == sibling) {
-			return;
-		}
+	if (ws->virtual_output && virtual_output_get_active_workspace(ws->virtual_output) == ws) {
+		return;
 	}
 
 	struct sway_seat *seat;
@@ -368,42 +406,24 @@ void workspace_consider_destroy(struct sway_workspace *ws) {
 		if (node == &ws->node) {
 			return;
 		}
-		if (sibling && node == &sibling->node) {
-			return;
-		}
 	}
 
 	workspace_begin_destroy(ws);
-	if (sibling) {
-		workspace_begin_destroy(sibling);
-	}
 }
 
-static bool workspace_valid_on_output(const char *output_name,
+static bool workspace_valid_on_output(struct sway_virtual_output *vo,
 		const char *ws_name) {
-	struct workspace_config *wsc = workspace_find_config(ws_name);
-	struct sway_output *output = output_by_name_or_id(output_name);
-	if (!output) {
-		return false;
-	}
-	if (!wsc) {
+	if (!workspace_find_config(ws_name)) {
 		return true;
 	}
-
-	for (int i = 0; i < wsc->outputs->length; i++) {
-		struct sway_output *ws_output =
-			output_by_name_or_id(wsc->outputs->items[i]);
-		if (ws_output) {
-			return ws_output == output;
-		}
-	}
-
-	// No preferred output is available: this workspace is open on any output.
-	return true;
+	// Assigned to the physical output, it can be in any of its virtual outputs
+	struct sway_virtual_output *ws_vo;
+	return workspace_get_assigned_output(ws_name, &ws_vo) == vo->output &&
+		(!ws_vo || ws_vo == vo);
 }
 
 static void workspace_name_from_binding(const struct sway_binding * binding,
-		const char* output_name, int *min_order, char **earliest_name) {
+		struct sway_virtual_output *vo, int *min_order, char **earliest_name) {
 	char *cmdlist = strdup(binding->command);
 	char *dup = cmdlist;
 	char *name = NULL;
@@ -464,7 +484,7 @@ static void workspace_name_from_binding(const struct sway_binding * binding,
 
 		// make sure that the workspace can appear on the given
 		// output
-		if (!workspace_valid_on_output(output_name, _target)) {
+		if (!workspace_valid_on_output(vo, _target)) {
 			free(_target);
 			free(dup);
 			return;
@@ -482,27 +502,25 @@ static void workspace_name_from_binding(const struct sway_binding * binding,
 	free(dup);
 }
 
-char *workspace_next_name(const char *output_name) {
+char *workspace_next_name_in_virtual_output(struct sway_virtual_output *vo) {
 	sway_log(SWAY_DEBUG, "Workspace: Generating new workspace name for output %s",
-			output_name);
+			vo->name);
 	// Scan for available workspace names by looking through output-workspace
 	// assignments primarily, falling back to bindings and numbers.
-	struct sway_mode *mode = config->current_mode;
-
-	struct sway_output *output = output_by_name_or_id(output_name);
-	if (!output) {
-		return NULL;
-	}
+	list_t *sources = config->current_mode->sources;
 
 	int order = INT_MAX;
 	char *target = NULL;
-	for (int i = 0; i < mode->keysym_bindings->length; ++i) {
-		workspace_name_from_binding(mode->keysym_bindings->items[i],
-				output_name, &order, &target);
-	}
-	for (int i = 0; i < mode->keycode_bindings->length; ++i) {
-		workspace_name_from_binding(mode->keycode_bindings->items[i],
-				output_name, &order, &target);
+	for (int m = 0; m < sources->length; ++m) {
+		struct sway_mode *mode = sources->items[m];
+		for (int i = 0; i < mode->keysym_bindings->length; ++i) {
+			workspace_name_from_binding(mode->keysym_bindings->items[i],
+					vo, &order, &target);
+		}
+		for (int i = 0; i < mode->keycode_bindings->length; ++i) {
+			workspace_name_from_binding(mode->keycode_bindings->items[i],
+					vo, &order, &target);
+		}
 	}
 	for (int i = 0; i < config->workspace_configs->length; ++i) {
 		// Unlike with bindings, this does not guarantee order
@@ -510,36 +528,29 @@ char *workspace_next_name(const char *output_name) {
 		if (workspace_by_name(wsc->workspace)) {
 			continue;
 		}
-		bool found = false;
-		for (int j = 0; j < wsc->outputs->length; ++j) {
-			struct sway_output *ws_output =
-				output_by_name_or_id(wsc->outputs->items[j]);
-			if (ws_output) {
-				if (ws_output == output) {
-					found = true;
-					free(target);
-					target = strdup(wsc->workspace);
-				}
-				break;
-			}
-		}
-		if (found) {
+		if (workspace_valid_on_output(vo, wsc->workspace)) {
+			free(target);
+			target = strdup(wsc->workspace);
 			break;
 		}
 	}
 	if (target != NULL) {
 		return target;
 	}
-	// As a fall back, use the next available number that is not reserved for
-	// another enabled output. Default workspaces must obey the same priorities
-	// as names selected from bindings and explicit assignments.
+	// As a fall back, use the next available number
 	char name[12] = "";
 	unsigned int ws_num = 1;
 	do {
 		snprintf(name, sizeof(name), "%u", ws_num++);
-	} while (workspace_by_number(name) ||
-			!workspace_valid_on_output(output_name, name));
+	} while (workspace_by_number(name));
 	return strdup(name);
+}
+
+char *workspace_next_name(const char *output_name) {
+	// A new workspace of an output goes to its active virtual output
+	struct sway_virtual_output *vo = output_virtual_outputs_get_active(
+			output_by_name_or_id(output_name));
+	return vo ? workspace_next_name_in_virtual_output(vo) : NULL;
 }
 
 static bool _workspace_by_number(struct sway_workspace *ws, void *data) {
@@ -730,12 +741,15 @@ struct sway_workspace *workspace_next(struct sway_workspace *workspace) {
 }
 
 /**
- * Get the previous or next workspace on the specified output. Wraps around at
- * the end and beginning.  If next is false, the previous workspace is returned,
- * otherwise the next one is returned.
+ * Get the previous or next workspace on the specified virtual output. Virtual
+ * outputs are treated like real outputs for this command. Wraps around at the
+ * end and beginning if workspace_switch_wrapping is enabled.
  */
 static struct sway_workspace *workspace_output_prev_next_impl(
-		struct sway_output *output, int dir) {
+		struct sway_virtual_output *vo, int dir) {
+	if (!vo) {
+		return NULL;
+	}
 	struct sway_seat *seat = input_manager_current_seat();
 	struct sway_workspace *workspace = seat_get_focused_workspace(seat);
 	if (!workspace) {
@@ -744,26 +758,35 @@ static struct sway_workspace *workspace_output_prev_next_impl(
 		return NULL;
 	}
 
-	int index = list_find(output->workspaces, workspace);
+	int index = list_find(vo->workspaces, workspace);
+	if (index < 0) {
+		index = 0;
+	}
 	if (config->workspace_next_on_output_create_empty) {
-		if (index + dir >= output->workspaces->length) {
-			char *ws_name = workspace_next_name(output->wlr_output->name);
-			struct sway_workspace *ws = workspace_create(output, ws_name);
-			free(ws_name);
-			return ws;
+		if (index + dir >= vo->workspaces->length) {
+			return virtual_output_create_workspace(vo);
 		}
 	}
-	size_t new_index = wrap(index + dir, output->workspaces->length);
-	return output->workspaces->items[new_index];
+
+	if (!vo->workspaces->length) {
+		return virtual_output_create_workspace(vo);
+	}
+	size_t new_index;
+	if (config->workspace_switch_wrapping) {
+		new_index = wrap(index + dir, vo->workspaces->length);
+	} else {
+		new_index = max(0, min(index + dir, vo->workspaces->length - 1));
+	}
+	return vo->workspaces->items[new_index];
 }
 
 
 struct sway_workspace *workspace_output_next(struct sway_workspace *current) {
-	return workspace_output_prev_next_impl(current->output, 1);
+	return workspace_output_prev_next_impl(current ? current->virtual_output : NULL, 1);
 }
 
 struct sway_workspace *workspace_output_prev(struct sway_workspace *current) {
-	return workspace_output_prev_next_impl(current->output, -1);
+	return workspace_output_prev_next_impl(current ? current->virtual_output : NULL, -1);
 }
 
 static int workspace_name_cmp(const void *left, const void *right) {
@@ -778,16 +801,20 @@ static int workspace_name_cmp(const void *left, const void *right) {
 
 char *workspace_output_configured_neighbor(struct sway_workspace *current,
 		bool next) {
+	struct sway_virtual_output *vo = current->virtual_output;
+	if (!vo) {
+		return NULL;
+	}
 	list_t *names = create_list();
 	for (int i = 0; i < config->workspace_configs->length; ++i) {
 		struct workspace_config *wsc = config->workspace_configs->items[i];
 		struct sway_workspace *ws = root_find_workspace(_workspace_by_name,
 				wsc->workspace);
-		// An existing workspace's actual output wins over its initial placement.
-		// For an empty slot, honour the first available output in its priority list.
-		if (ws ? ws->output == current->output :
-				workspace_valid_on_output(current->output->wlr_output->name,
-					wsc->workspace)) {
+		// An existing workspace's actual virtual output wins over its initial
+		// placement. For an empty slot, honour the first available output in its
+		// priority list.
+		if (ws ? ws->virtual_output == vo :
+				workspace_valid_on_output(vo, wsc->workspace)) {
 			list_add(names, wsc->workspace);
 		}
 	}
@@ -796,8 +823,8 @@ char *workspace_output_configured_neighbor(struct sway_workspace *current,
 		return NULL;
 	}
 	// Include dynamically created workspaces without duplicating declared slots.
-	for (int i = 0; i < current->output->workspaces->length; ++i) {
-		struct sway_workspace *ws = current->output->workspaces->items[i];
+	for (int i = 0; i < vo->workspaces->length; ++i) {
+		struct sway_workspace *ws = vo->workspaces->items[i];
 		bool present = false;
 		for (int j = 0; j < names->length; ++j) {
 			if (strcmp(names->items[j], ws->name) == 0) {
@@ -814,7 +841,13 @@ char *workspace_output_configured_neighbor(struct sway_workspace *current,
 	char *target = NULL;
 	for (int i = 0; i < names->length; ++i) {
 		if (strcmp(names->items[i], current->name) == 0) {
-			int index = wrap(i + (next ? 1 : -1), names->length);
+			int index = i + (next ? 1 : -1);
+			if (config->workspace_switch_wrapping) {
+				index = wrap(index, names->length);
+			} else {
+				// Like workspace_output_prev_next_impl: stop at the ends.
+				index = max(0, min(index, names->length - 1));
+			}
 			target = strdup(names->items[index]);
 			break;
 		}
@@ -845,238 +878,93 @@ struct sway_workspace *workspace_auto_back_and_forth(
 	return workspace;
 }
 
-struct workspace_switch_container_data {
-	struct sway_container *container;
-	double y;
-};
+// Animated workspace switches
 
-struct workspace_switch_data {
-	struct sway_output *output;
-	struct sway_workspace *from;
-	struct sway_workspace *to;
-	list_t *from_containers;
-	list_t *to_containers;
-	struct sway_root_filters *root_filters;
-	struct wl_listener from_destroy;
-	struct wl_listener to_destroy;
-};
-
-static void handle_from_workspace_destroy(struct wl_listener *listener, void *data) {
-	struct workspace_switch_data *wdata = wl_container_of(listener, wdata, from_destroy);
-	wdata->from = NULL;
-	wl_list_remove(&listener->link);
-	wl_list_init(&listener->link);
+bool workspace_is_panning(struct sway_workspace *ws) {
+	return ws->animation.off.animating;
 }
 
-static void handle_to_workspace_destroy(struct wl_listener *listener, void *data) {
-	struct workspace_switch_data *wdata = wl_container_of(listener, wdata, to_destroy);
-	wdata->to = NULL;
-	wl_list_remove(&listener->link);
-	wl_list_init(&listener->link);
+double workspace_switch_offset(struct sway_workspace *ws) {
+	return ws->animation.off.animating ? ws->animation.off.value : 0.0;
 }
 
-static void workspace_switch_callback_end(void *callback_data) {
-	struct workspace_switch_data *data = callback_data;
-	data->output->workspace_switching = false;
-	root_filters_destroy(root, data->root_filters);
-
-	if (data->from) {
-		wl_list_remove(&data->from_destroy.link);
+void workspace_hide(struct sway_workspace *ws) {
+	wlr_scene_node_set_enabled(&ws->layers.tiling->node, false);
+	wlr_scene_node_set_enabled(&ws->layers.fullscreen->node, false);
+	for (int i = 0; i < ws->current.floating->length; ++i) {
+		struct sway_container *floater = ws->current.floating->items[i];
+		wlr_scene_node_set_enabled(&floater->scene_tree->node, false);
 	}
-	if (data->to) {
-		wl_list_remove(&data->to_destroy.link);
-	}
-
-	for (int i = 0; i < data->from_containers->length; ++i) {
-		struct workspace_switch_container_data *cdata = data->from_containers->items[i];
-		cdata->container->pending.y = cdata->y;
-		cdata->container->current.y = cdata->y;
-		node_set_dirty(&cdata->container->node);
-	}
-	for (int i = 0; i < data->to_containers->length; ++i) {
-		struct workspace_switch_container_data *cdata = data->to_containers->items[i];
-		cdata->container->current.y = cdata->y;
-		node_set_dirty(&cdata->container->node);
-	}
-
-	if (data->from && data->from->output) {
-		node_set_dirty(&data->from->node);
-	}
-	if (data->to && data->to->output) {
-		node_set_dirty(&data->to->node);
-	}
-
-	list_free_items_and_destroy(data->from_containers);
-	list_free_items_and_destroy(data->to_containers);
-	free(data);
 }
 
-static bool workspace_switch_output_fullscreen_filter(struct sway_output *output,
-		void *filter_data) {
-	struct workspace_switch_data *data = filter_data;
-	if (output != data->output) {
-		return false;
-	}
-	return (data->from && data->from->current.fullscreen) ||
-		(data->to && data->to->current.fullscreen);
-}
-
-static bool switching_output(struct sway_workspace *workspace,
-		struct workspace_switch_data *data) {
-	if (!data) {
-		return false;
-	}
-	struct sway_output *output = workspace->output;
-	struct sway_output *from_output = data->from ? data->from->output : NULL;
-	struct sway_output *to_output = data->to ? data->to->output : NULL;
-	if (!output || !from_output || !to_output) {
-		return false;
-	}
-	if (output == from_output || output == to_output) {
-		return true;
-	}
-	return false;
-}
-
-static bool workspace_switch_animation_filter(struct sway_workspace *workspace, void *filter_data) {
-	return switching_output(workspace, filter_data);
-}
-
-static bool workspace_switch_workspace_filter(struct sway_workspace *workspace, void *filter_data) {
-	if (switching_output(workspace, filter_data)) {
-		struct workspace_switch_data *data = filter_data;
-		return workspace == data->from || workspace == data->to;
-	}
-	if (!layout_overview_workspaces_enabled()) {
-		struct sway_output *output = workspace->output;
-		struct sway_workspace *active = output->current.active_workspace;
-		if (workspace != active) {
-			if (workspace->split.split != WORKSPACE_SPLIT_NONE &&
-				workspace->split.sibling == active) {
-				return true;
-			}
-			return false;
-		}
-	}
-	return true;
-}
-
-static bool workspace_switch_container_filter_child(struct sway_workspace *workspace,
-		struct sway_container *container, void *filter_data) {
-	struct workspace_switch_data *data = filter_data;
-	for (int i = 0; i < data->from_containers->length; ++i) {
-		struct workspace_switch_container_data *container_data = data->from_containers->items[i];
-		if (container == container_data->container) {
-			return true;
-		}
-	}
-	for (int i = 0; i < data->to_containers->length; ++i) {
-		struct workspace_switch_container_data *container_data = data->to_containers->items[i];
-		if (container == container_data->container) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool filter_container_and_children(sway_root_container_filter_func_t container_filter,
-		struct sway_workspace *workspace, struct sway_container *container, void *data) {
-	if (container->pending.children) {
-		for (int i = 0; i < container->pending.children->length; ++i) {
-			struct sway_container *con = container->pending.children->items[i];
-			if (filter_container_and_children(container_filter, workspace, con, data)) {
-				return true;
-			}
-		}
-	} else if (container->view) {
-		return container_filter(workspace, container, data);
-	}
-	return false;
-}
-
-static bool workspace_switch_container_filter(struct sway_workspace *workspace,
-		struct sway_container *container, void *filter_data) {
-	if (!switching_output(workspace, filter_data)) {
-		return true;
-	}
-	return filter_container_and_children(workspace_switch_container_filter_child,
-		workspace, container, filter_data);
-}
-
-
-static bool container_visible(struct sway_workspace *workspace,
+bool workspace_container_visible(struct sway_workspace *workspace,
 		struct sway_container *container) {
-	float scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0f;
 	struct sway_output *output = workspace->output;
-	if (container->pending.x >= output->lx + output->width ||
-		container->pending.x + scale * container->pending.width <= output->lx ||
-		container->pending.y >= output->ly + output->height ||
-		container->pending.y + scale * container->pending.height <= output->ly) {
+	if (!output) {
 		return false;
 	}
-	return true;
+	struct wlr_box *area = workspace_get_output_area(workspace);
+	const double min_x = area ? area->x : output->lx;
+	const double min_y = area ? area->y : output->ly;
+	const double max_x = min_x + (area ? area->width : output->width);
+	const double max_y = min_y + (area ? area->height : output->height);
+	struct wlr_fbox box;
+	layout_container_global_box(container, false, &box);
+	return box.x < max_x && box.x + box.width > min_x &&
+		box.y < max_y && box.y + box.height > min_y;
 }
 
-typedef void (*add_delta_to_container_func_t)(struct sway_container *con, double delta);
-
-static void add_delta_to_current(struct sway_container *con, double delta) {
-	if (!container_is_sticky_or_child(con)) {
-		con->current.y += delta;
-		node_set_dirty(&con->node);
-	}
-}
-
-static void add_delta_to_pending(struct sway_container *con, double delta) {
-	if (!container_is_sticky_or_child(con)) {
-		con->pending.y += delta;
-		node_set_dirty(&con->node);
-	}
-}
-
-static void select_visible_containers(list_t *containers,
-		struct sway_workspace *workspace, list_t *children,
-		double *min_y, double *max_y) {
+static void workspace_visible_extent(struct sway_workspace *workspace,
+		list_t *children, double *min_y, double *max_y) {
 	if (!workspace->output || children->length == 0) {
 		return;
 	}
 	for (int i = 0; i < children->length; ++i) {
 		struct sway_container *con = children->items[i];
-		if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
+		if (con->pending.filtered) {
 			continue;
 		}
-		if (container_visible(workspace, con)) {
-			struct workspace_switch_container_data *container_data =
-				malloc(sizeof(struct workspace_switch_container_data));
-			container_data->container = con;
-			container_data->y = con->pending.y;
-			list_add(containers, container_data);
-			if (con->pending.children) {
-				select_visible_containers(containers, workspace,
-					con->pending.children, min_y, max_y);
+		if (container_is_sticky_or_child(con)) {
+			continue;
+		}
+		if (!workspace_container_visible(workspace, con)) {
+			continue;
+		}
+		if (con->pending.children) {
+			workspace_visible_extent(workspace, con->pending.children, min_y, max_y);
+		}
+		if (con->pending.parent || container_is_floating(con)) {
+			const double gap = layout_transform_workspace_scale(workspace, false) *
+				workspace->gaps_inner;
+			struct wlr_fbox box;
+			layout_container_global_box(con, false, &box);
+			const double miny = box.y - gap;
+			const double maxy = box.y + box.height + gap;
+			if (miny < *min_y) {
+				*min_y = miny;
 			}
-			node_set_dirty(&con->node);
-			if (con->pending.parent) {
-				float scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0f;
-				int gap = workspace->gaps_inner;
-				const double miny = con->pending.y - gap;
-				const double maxy = con->pending.y + scale * (con->pending.height + gap);
-				if (miny < *min_y) {
-					*min_y = miny;
-				}
-				if (maxy > *max_y) {
-					*max_y = maxy;
-				}
+			if (maxy > *max_y) {
+				*max_y = maxy;
 			}
 		}
 	}
 }
 
-static void add_delta_to_containers(list_t *containers,
-		add_delta_to_container_func_t add_delta, double delta) {
-	for (int i = 0; i < containers->length; ++i) {
-		struct workspace_switch_container_data *data = containers->items[i];
-		add_delta(data->container, delta);
+// Set ws's offset from origin to destination. If already animating, keep
+// current offset and set the new destination.
+static void workspace_switch_set_offset(struct sway_workspace *ws, double origin,
+		double destination, struct sway_animation_spec *spec,
+		struct sway_animation_group *group) {
+	if (!ws || ws->node.destroying) {
+		return;
 	}
+	animated_variable_reset(&ws->animation.off, origin);
+	const struct sway_animation_options options = {
+		.spec = spec,
+		.group = group,
+		.clock = output_animation_clock(ws->output),
+	};
+	animated_variable_set(&ws->animation.off, destination, &options);
 }
 
 static bool workspace_switch_down(struct sway_output *output,
@@ -1101,96 +989,46 @@ static bool workspace_switch_down(struct sway_output *output,
 	return f_idx < t_idx;
 }
 
-static void animate_workspace_switch(struct sway_output *output,
-		struct sway_workspace *from, struct sway_workspace *to) {
-	if (output->workspace_switching && !animation_animating()) {
-		sway_log(SWAY_ERROR, "Switching workspace twice in the same transaction");
+void workspace_switch_animate(struct sway_output *output,
+		struct sway_workspace *from, struct sway_workspace *to,
+		struct sway_animation_spec *spec, struct sway_animation_group *group) {
+	if (!from || !to || to == from || to->node.destroying ||
+			to->output != output) {
 		return;
 	}
-	output->workspace_switching = true;
+	if (from->virtual_output && from->virtual_output != to->virtual_output) {
+		return;
+	}
 	bool down = workspace_switch_down(output, from, to);
-
-	// Store the from workspace data here, because it may get deleted when
-	// calling animation_end() if it is empty. workspace_switch_callback_end
-	// calls transaction_commit_dirty(), which will destroy workspaces marked
-	// for deletion, and empty workspaces that are not active are marked for
-	// deletion.
-	struct workspace_switch_data *data = malloc(sizeof(struct workspace_switch_data));
-	const double from_y = from->y;
-	const int from_height = from->height;
-	data->output = output;
-	data->from = from->node.destroying ? NULL: from;
-	data->to = to;
-	data->from_containers = create_list();
-	data->to_containers = create_list();
-
-	data->from_destroy.notify = handle_from_workspace_destroy;
-	if (data->from) {
-		wl_signal_add(&data->from->node.events.destroy, &data->from_destroy);
-	} else {
-		wl_list_init(&data->from_destroy.link);
-	}
-
-	data->to_destroy.notify = handle_to_workspace_destroy;
-	if (data->to) {
-		wl_signal_add(&data->to->node.events.destroy, &data->to_destroy);
-	} else {
-		wl_list_init(&data->to_destroy.link);
-	}
-
-	animation_end();
-	animation_set_type(ANIMATION_WORKSPACE_SWITCH);
-
-	// Make sure container positions are re-arranged in case there are
-	// several commands happening in the workspace_switch transaction.
-	transaction_workspace_arrange(to);
-	if (data->from) {
-		transaction_workspace_arrange(data->from);
-	}
+	struct wlr_box *area = workspace_get_output_area(to);
+	const int output_height = area ? area->height : output->height;
 
 	double min_y_to = to->y, max_y_to = to->y + to->height;
-	if (root->filters->workspace_tiling_filter(to, root->filters->workspace_tiling_filter_data)) {
-		select_visible_containers(data->to_containers, to, to->tiling, &min_y_to, &max_y_to);
-	}
-	if (root->filters->workspace_floating_filter(to, root->filters->workspace_floating_filter_data)) {
-		select_visible_containers(data->to_containers, to, to->floating, &min_y_to, &max_y_to);
-	}
-	double min_y_from = from_y, max_y_from = from_y + from_height;
-	if (data->from) {
-		if (root->filters->workspace_tiling_filter(from, root->filters->workspace_tiling_filter_data)) {
-			select_visible_containers(data->from_containers, from, from->tiling, &min_y_from, &max_y_from);
-		}
-		if (root->filters->workspace_floating_filter(from, root->filters->workspace_floating_filter_data)) {
-			select_visible_containers(data->from_containers, from, from->floating, &min_y_from, &max_y_from);
-		}
-	}
+	workspace_visible_extent(to, to->tiling, &min_y_to, &max_y_to);
+	workspace_visible_extent(to, to->floating, &min_y_to, &max_y_to);
 
-	data->root_filters = root_filters_create(root);
-	data->root_filters->output_fullscreen_filter = workspace_switch_output_fullscreen_filter;
-	data->root_filters->output_fullscreen_filter_data = data;
-	data->root_filters->free_animation_activation_filter = workspace_switch_animation_filter;
-	data->root_filters->free_animation_activation_filter_data = data;
-	data->root_filters->workspace_filter = workspace_switch_workspace_filter;
-	data->root_filters->workspace_filter_data = data;
-	data->root_filters->container_filter = workspace_switch_container_filter;
-	data->root_filters->container_filter_data = data;
+	const double from_y = from ? from->y : to->y;
+	const int from_height = from ? from->height : to->height;
+	double min_y_from = from_y, max_y_from = from_y + from_height;
+	if (from) {
+		workspace_visible_extent(from, from->tiling, &min_y_from, &max_y_from);
+		workspace_visible_extent(from, from->floating, &min_y_from, &max_y_from);
+	}
 
 	double delta;
 	if (down) {
-		delta = output->height + max_y_from - (from_y + from_height)
+		delta = output_height + max_y_from - (from_y + from_height)
 			+ (from_y - min_y_to);
 	} else {
-		delta = output->height + max_y_to - (from_y + from_height)
+		delta = output_height + max_y_to - (from_y + from_height)
 			+ (from_y - min_y_from);
 		delta = -delta;
 	}
-	add_delta_to_containers(data->to_containers, add_delta_to_current, delta);
-	add_delta_to_containers(data->from_containers, add_delta_to_pending, -delta);
 
-	struct sway_animation_callbacks *callbacks = animation_get_callbacks();
-	callbacks->callback_end = workspace_switch_callback_end;
-	callbacks->callback_end_data = data;
-	animation_set_callbacks(callbacks);
+	// The incoming workspace slides from delta into its final position, and
+	// the outgoing one slides to -delta.
+	workspace_switch_set_offset(to, delta, 0.0, spec, group);
+	workspace_switch_set_offset(from, 0.0, -delta, spec, group);
 }
 
 static void workspace_consider_destroy_iter(struct sway_workspace *workspace,
@@ -1211,6 +1049,8 @@ bool workspace_switch(struct sway_workspace *workspace) {
 	if (!old_ws) {
 		old_ws = seat_get_focused_workspace(seat);
 	}
+	// Store old_vo: old_ws may be detached and lose its virtual output if empty
+	struct sway_virtual_output *old_vo = old_ws ? old_ws->virtual_output : NULL;
 
 	struct sway_node *next = seat_get_focus_inactive(seat, &workspace->node);
 	if (next == NULL) {
@@ -1223,10 +1063,15 @@ bool workspace_switch(struct sway_workspace *workspace) {
 		(old_ws->output && old_ws->output == workspace->output) ||
 		(old_ws->output && !workspace->output) ||
 		(!old_ws->output && workspace->output)) &&
-		workspace->split.sibling != old_ws &&
-		animation_enabled() && animation_path_enabled(ANIMATION_WORKSPACE_SWITCH)) {
-		struct sway_output *output = old_ws->output ? old_ws->output : workspace->output;
-		animate_workspace_switch(output, old_ws, workspace);
+		(!old_vo || old_vo == workspace->virtual_output) &&
+		animation_enabled() && animation_type_enabled(ANIMATION_WORKSPACE_SWITCH)) {
+		transaction_set_animation(ANIMATION_WORKSPACE_SWITCH);
+		if (workspace->output) {
+			workspace->output->workspace_switch_animated = true;
+			node_set_dirty(&workspace->output->node);
+		}
+		node_set_dirty(&old_ws->node);
+		node_set_dirty(&workspace->node);
 	} else {
 		arrange_workspace(workspace);
 	}
@@ -1237,23 +1082,32 @@ bool workspace_switch(struct sway_workspace *workspace) {
 	return true;
 }
 
+static bool workspace_is_active_on_output(struct sway_workspace *ws) {
+	if (ws->virtual_output) {
+		return virtual_output_is_visible(ws->virtual_output) &&
+			virtual_output_get_active_workspace(ws->virtual_output) == ws;
+	}
+	return ws->output && output_get_active_workspace(ws->output) == ws;
+}
+
 bool workspace_is_visible(struct sway_workspace *ws) {
+	if (ws->node.destroying) {
+		return false;
+	}
+	if (layout_overview_workspaces_enabled() || workspace_is_panning(ws)) {
+		return true;
+	}
+	return workspace_is_active_on_output(ws);
+}
+
+bool workspace_is_visible_settled(struct sway_workspace *ws) {
 	if (ws->node.destroying) {
 		return false;
 	}
 	if (layout_overview_workspaces_enabled()) {
 		return true;
 	}
-	struct sway_workspace *workspace = output_get_active_workspace(ws->output);
-	if (workspace == ws) {
-		return true;
-	}
-	if (workspace &&
-		workspace->split.split != WORKSPACE_SPLIT_NONE &&
-		workspace->split.sibling == ws) {
-		return true;
-	}
-	return false;
+	return workspace_is_active_on_output(ws);
 }
 
 bool workspace_is_empty(struct sway_workspace *ws) {
@@ -1284,9 +1138,25 @@ static int workspace_output_get_priority(struct sway_workspace *ws,
 	return index_name < 0 || index_id < index_name ? index_id : index_name;
 }
 
+static int workspace_output_get_first_priority(struct sway_workspace *ws,
+		struct sway_output *output) {
+	char identifier[128];
+	output_get_identifier(identifier, sizeof(identifier), output);
+	const char *name = output->wlr_output->name;
+	const size_t length = strlen(name);
+	for (int i = 0; i < ws->output_priority->length; ++i) {
+		const char *item = ws->output_priority->items[i];
+		if (strcmp(item, identifier) == 0 || (strncmp(item, name, length) == 0 &&
+				(item[length] == '\0' || item[length] == ':'))) {
+			return i;
+		}
+	}
+	return -1;
+}
+
 void workspace_output_raise_priority(struct sway_workspace *ws,
 		struct sway_output *old_output, struct sway_output *output) {
-	int old_index = workspace_output_get_priority(ws, old_output);
+	int old_index = workspace_output_get_first_priority(ws, old_output);
 	if (old_index < 0) {
 		return;
 	}
@@ -1312,17 +1182,24 @@ void workspace_output_add_priority(struct sway_workspace *workspace,
 	}
 }
 
-struct sway_output *workspace_output_get_highest_available(
-		struct sway_workspace *ws) {
-	for (int i = 0; i < ws->output_priority->length; i++) {
-		const char *name = ws->output_priority->items[i];
-		struct sway_output *output = output_by_name_or_id(name);
-		if (output) {
-			return output;
-		}
+void workspace_virtual_output_raise_priority(struct sway_workspace *ws) {
+	struct sway_virtual_output *vo = ws->virtual_output;
+	if (!vo || !vo->parent) {
+		return;
 	}
+	int index = list_seq_find(ws->output_priority, find_output, vo->name);
+	char *name = index < 0 ? strdup(vo->name) : ws->output_priority->items[index];
+	if (index >= 0) {
+		list_del(ws->output_priority, index);
+	}
+	index = workspace_output_get_first_priority(ws, vo->output);
+	list_insert(ws->output_priority,
+			index < 0 ? ws->output_priority->length : index, name);
+}
 
-	return NULL;
+struct sway_output *workspace_output_get_highest_available(
+		struct sway_workspace *ws, struct sway_virtual_output **vo) {
+	return first_available_output(ws->output_priority, vo);
 }
 
 static bool find_urgent_iterator(struct sway_container *con, void *data) {
@@ -1330,6 +1207,9 @@ static bool find_urgent_iterator(struct sway_container *con, void *data) {
 }
 
 void workspace_detect_urgent(struct sway_workspace *workspace) {
+	if (workspace->node.destroying) {
+		return;
+	}
 	bool new_urgent = (bool)workspace_find_container(workspace,
 			find_urgent_iterator, NULL);
 
@@ -1392,15 +1272,17 @@ static void set_workspace(struct sway_container *container, void *data) {
 }
 
 void workspace_detach(struct sway_workspace *workspace) {
-	if (workspace->split.split != WORKSPACE_SPLIT_NONE) {
-		workspace_split_reset(workspace);
-	}
+	virtual_output_detach_workspace(workspace);
 	struct sway_output *output = workspace->output;
 	int index = list_find(output->workspaces, workspace);
 	if (index != -1) {
 		list_del(output->workspaces, index);
 	}
 	workspace->output = NULL;
+
+	// Reparent to avoid destruction when disabling the workspace output
+	wlr_scene_node_reparent(&workspace->jump.text_tree->node, root->staging);
+	wlr_scene_node_reparent(&workspace->jump.name_tree->node, root->staging);
 
 	node_set_dirty(&workspace->node);
 	node_set_dirty(&output->node);
@@ -1440,9 +1322,8 @@ void workspace_add_floating(struct sway_workspace *workspace,
 	}
 	list_add(workspace->floating, con);
 	con->pending.workspace = workspace;
-	if (layout_overview_workspaces_enabled()) {
-		con->scene_tree->node.info.workspace = workspace;
-	}
+	wlr_scene_node_info_set_workspace(&con->scene_tree->node,
+		layout_overview_workspaces_enabled() ? workspace : NULL);
 	container_for_each_child(con, set_workspace, NULL);
 	container_handle_fullscreen_reparent(con);
 	node_set_dirty(&workspace->node);
@@ -1577,71 +1458,40 @@ size_t workspace_num_sticky_containers(struct sway_workspace *ws) {
 	return count;
 }
 
+struct wlr_box *workspace_get_output_area(struct sway_workspace *workspace) {
+	if (workspace->virtual_output) {
+		return &workspace->virtual_output->output_area;
+	}
+	if (workspace->output && workspace->output->root_virtual_output) {
+		return &workspace->output->root_virtual_output->output_area;
+	}
+	return NULL;
+}
+
 struct wlr_box *workspace_get_output_usable_area(struct sway_workspace *workspace) {
-	if (workspace->split.split == WORKSPACE_SPLIT_NONE) {
-		return &workspace->output->usable_area;
-	} else {
-		return &workspace->split.usable_area;
+	if (workspace->virtual_output) {
+		return &workspace->virtual_output->usable_area;
 	}
+	return workspace->output ? &workspace->output->usable_area : NULL;
 }
 
-void workspace_split(struct sway_workspace *workspace, enum sway_workspace_split split,
-		double fraction, int gap) {
-	if (!workspace || !workspace->output ||
-		!(split == WORKSPACE_SPLIT_HORIZONTAL || split == WORKSPACE_SPLIT_VERTICAL)) {
-		return;
-	}
+bool workspace_is_split_output(struct sway_workspace *workspace) {
+	struct wlr_box *box = workspace_get_output_area(workspace);
 	struct sway_output *output = workspace->output;
-	struct sway_workspace *child;
-	if (workspace->split.split == WORKSPACE_SPLIT_NONE) {
-		char *name = workspace_next_name(output->wlr_output->name);
-		child = workspace_create(workspace->output, name);
-	} else {
-		child = workspace->split.sibling;
+	if (!box || !output) {
+		return false;
 	}
-	child->split.sibling = workspace;
-	child->split.fraction = fraction;
-	child->split.gap = gap;
-	workspace->split.sibling = child;
-	workspace->split.fraction = fraction;
-	workspace->split.gap = gap;
-	if (split == WORKSPACE_SPLIT_VERTICAL) {
-		workspace->split.split = WORKSPACE_SPLIT_LEFT;
-		child->split.split = WORKSPACE_SPLIT_RIGHT;
-	} else {
-		workspace->split.split = WORKSPACE_SPLIT_TOP;
-		child->split.split = WORKSPACE_SPLIT_BOTTOM;
-	}
-	child->x = 0;
-	child->y = 0;
-	child->width = 0;
-	child->height = 0;
-	workspace->x = 0;
-	workspace->y = 0;
-	workspace->width = 0;
-	workspace->height = 0;
-	arrange_workspace(workspace);
-	arrange_workspace(child);
-	child->layers.tiling->node.info.output_box = &child->split.output_area;
-	workspace->layers.tiling->node.info.output_box = &workspace->split.output_area;
-	output_damage_whole(output);
-	node_set_dirty(&workspace->node);
-	node_set_dirty(&child->node);
+	return box->x != output->lx || box->y != output->ly ||
+		box->width != output->width || box->height != output->height;
 }
 
-void workspace_split_reset(struct sway_workspace *workspace) {
-	if (workspace->split.split == WORKSPACE_SPLIT_NONE) {
-		return;
+static void workspace_swap_update_order(struct sway_workspace *first,
+		struct sway_workspace *second) {
+	virtual_output_sort_workspaces(first->virtual_output);
+	if (second->virtual_output != first->virtual_output) {
+		virtual_output_sort_workspaces(second->virtual_output);
 	}
-	workspace->split.split = WORKSPACE_SPLIT_NONE;
-	workspace->layers.tiling->node.info.output_box = NULL;
-	struct sway_workspace *sibling = workspace->split.sibling;
-	sibling->split.split = WORKSPACE_SPLIT_NONE;
-	sibling->layers.tiling->node.info.output_box = NULL;
-	arrange_workspace(workspace);
-	arrange_workspace(sibling);
-	node_set_dirty(&workspace->node);
-	node_set_dirty(&sibling->node);
+	layout_overview_workspaces_recompute_scale();
 }
 
 void workspace_swap(struct sway_workspace *first, struct sway_workspace *second,
@@ -1654,10 +1504,13 @@ void workspace_swap(struct sway_workspace *first, struct sway_workspace *second,
 		if (second->output != first->output) {
 			output_sort_workspaces(second->output);
 		}
+		workspace_swap_update_order(first, second);
 		ipc_event_workspace(NULL, first, "rename");
 		ipc_event_workspace(NULL, second, "rename");
 		return;
 	}
+	struct sway_virtual_output *first_vo = first->virtual_output;
+	struct sway_virtual_output *second_vo = second->virtual_output;
 	if (first->output != second->output) {
 		struct sway_output *first_output = first->output;
 		struct sway_output *second_output = second->output;
@@ -1669,36 +1522,12 @@ void workspace_swap(struct sway_workspace *first, struct sway_workspace *second,
 	}
 	output_sort_workspaces(second->output);
 
-	struct sway_workspace *first_sibling = first->split.split == WORKSPACE_SPLIT_NONE ?
-		NULL : first->split.sibling;
-	struct sway_workspace *second_sibling = second->split.split == WORKSPACE_SPLIT_NONE ?
-		NULL : second->split.sibling;
-
-	// Swap split structures and fix them. If the workspaces are not split, no harm done
-	struct sway_workspace_split_data data = first->split;
-	first->split = second->split;
-	second->split = data;
-	// Fix siblings
-	if (first_sibling) {
-		if (first_sibling == second) {
-			first->split.sibling = second;
-		} else {
-			first_sibling->split.sibling = second;
-		}
+	// Swap the virtual outputs so both workspaces keep their place on screen.
+	if (first_vo && second_vo) {
+		virtual_output_set_workspace(first, second_vo);
+		virtual_output_set_workspace(second, first_vo);
 	}
-	if (second_sibling) {
-		if (second_sibling == first) {
-			second->split.sibling = first;
-		} else {
-			second_sibling->split.sibling = first;
-		}
-	}
-
-	// Update scene node info for split/non-split workspaces
-	first->layers.tiling->node.info.output_box = first->split.split == WORKSPACE_SPLIT_NONE ?
-		NULL : &first->split.output_area;
-	second->layers.tiling->node.info.output_box = second->split.split == WORKSPACE_SPLIT_NONE ?
-		NULL : &second->split.output_area;
+	workspace_swap_update_order(first, second);
 
 	arrange_workspace(first);
 	arrange_workspace(second);
@@ -1715,19 +1544,20 @@ void workspace_swap(struct sway_workspace *first, struct sway_workspace *second,
 	ipc_event_workspace(NULL, second, "move");
 }
 
-void workspace_move_to_output(struct sway_workspace *workspace,
-		struct sway_output *output) {
-	if (workspace->output == output) {
-		return;
-	}
+// Moves a workspace to a virtual output of another physical output
+static void move_to_output(struct sway_workspace *workspace,
+		struct sway_virtual_output *virtual_output) {
+	struct sway_output *output = virtual_output->output;
 	struct sway_output *old_output = workspace->output;
-	workspace_detach(workspace);
+	struct sway_virtual_output *old_vo = workspace->virtual_output;
 	struct sway_workspace *new_output_old_ws =
-		output_get_active_workspace(output);
+		virtual_output_get_active_workspace(virtual_output);
 	if (!sway_assert(new_output_old_ws, "Expected output to have a workspace")) {
 		return;
 	}
 
+	workspace_detach(workspace);
+	virtual_output_attach_workspace(virtual_output, workspace);
 	output_add_workspace(output, workspace);
 
 	// If moving the last workspace from the old output, create a new workspace
@@ -1739,6 +1569,10 @@ void workspace_move_to_output(struct sway_workspace *workspace,
 		free(ws_name);
 		seat_set_raw_focus(seat, &ws->node);
 	}
+	// A virtual output always keeps at least one workspace
+	if (old_vo && old_vo->workspaces->length == 0) {
+		virtual_output_create_workspace(old_vo);
+	}
 
 	workspace_consider_destroy(new_output_old_ws);
 
@@ -1747,6 +1581,41 @@ void workspace_move_to_output(struct sway_workspace *workspace,
 	seat_set_focus(seat, focus);
 	workspace_output_raise_priority(workspace, old_output, output);
 	ipc_event_workspace(NULL, workspace, "move");
+}
+
+void workspace_move_to_virtual_output(struct sway_workspace *workspace,
+		struct sway_virtual_output *virtual_output) {
+	if (!workspace || !virtual_output ||
+			workspace->virtual_output == virtual_output) {
+		return;
+	}
+	if (workspace->output != virtual_output->output) {
+		move_to_output(workspace, virtual_output);
+		return;
+	}
+	struct sway_virtual_output *old_vo = workspace->virtual_output;
+	virtual_output_set_workspace(workspace, virtual_output);
+	layout_follow_output(workspace);
+
+	// A virtual output always keeps at least one workspace
+	if (old_vo && old_vo->workspaces->length == 0) {
+		virtual_output_create_workspace(old_vo);
+	}
+	if (workspace->output) {
+		output_sort_workspaces(workspace->output);
+		node_set_dirty(&workspace->output->node);
+	}
+	node_set_dirty(&workspace->node);
+	ipc_event_workspace(NULL, workspace, "move");
+}
+
+void workspace_move_to_output(struct sway_workspace *workspace,
+		struct sway_output *output) {
+	if (workspace->output != output) {
+		// A workspace moved to an output goes to its active virtual output
+		workspace_move_to_virtual_output(workspace,
+				output_virtual_outputs_get_active(output));
+	}
 }
 
 bool workspace_is_fullscreen(struct sway_workspace *workspace) {

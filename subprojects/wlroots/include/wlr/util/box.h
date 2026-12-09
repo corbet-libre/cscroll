@@ -62,6 +62,15 @@ bool wlr_box_intersection(struct wlr_box *dest, const struct wlr_box *box_a,
 	const struct wlr_box *box_b);
 
 /**
+ * Gives the minimum bounding box that contains the two boxes.
+ *
+ * An empty box does not contribute to the bounding box. Returns an empty box if
+ * both boxes are empty.
+ */
+bool wlr_box_bounds(struct wlr_box *dest, const struct wlr_box *box_a,
+	const struct wlr_box *box_b);
+
+/**
  * Verifies if a point is contained within the bounds of a given struct wlr_box.
  *
  * For example:
@@ -98,6 +107,15 @@ void wlr_box_transform(struct wlr_box *dest, const struct wlr_box *box,
  * A box is considered empty if its width and/or height is zero or negative.
  */
 bool wlr_fbox_empty(const struct wlr_fbox *box);
+
+/**
+ * Gives the minimum bounding box that contains the two floating-point boxes.
+ *
+ * An empty box does not contribute to the bounding box. Returns an empty box if
+ * both boxes are empty.
+ */
+bool wlr_fbox_bounds(struct wlr_fbox *dest, const struct wlr_fbox *box_a,
+	const struct wlr_fbox *box_b);
 
 /**
  * Transforms a floating-point box inside a (0, 0, width, height) box.

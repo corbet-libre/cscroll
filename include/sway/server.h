@@ -112,6 +112,9 @@ struct sway_server {
 	struct wlr_export_dmabuf_manager_v1 *export_dmabuf_manager_v1;
 	struct wlr_security_context_manager_v1 *security_context_manager_v1;
 
+	struct wlr_ext_output_image_capture_source_manager_v1 *ext_output_image_capture_source_manager_v1;
+	struct wl_listener new_output_capture_request;
+
 	struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1 *ext_foreign_toplevel_image_capture_source_manager_v1;
 	struct wl_listener new_foreign_toplevel_capture_request;
 
@@ -136,6 +139,8 @@ struct sway_server {
 	// regardless of readiness.
 	size_t txn_timeout_ms;
 
+	struct sway_animation_manager *animation_manager;
+
 	// Stores a transaction after it has been committed, but is waiting for
 	// views to ack the new dimensions before being applied. A queued
 	// transaction is frozen and must not have new instructions added to it.
@@ -149,11 +154,6 @@ struct sway_server {
 	// Stores the nodes that have been marked as "dirty" and will be put into
 	// the pending transaction.
 	list_t *dirty_nodes;
-
-	// When this is true, the pending transaction will not be committed until
-	// the animation for the previous transaction ends. In the meantime, all
-	// the transaction commits will be merged into the pending transaction.
-	bool delay_transaction;
 
 	struct wl_event_source *delayed_modeset;
 };

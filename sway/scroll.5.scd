@@ -62,8 +62,8 @@ The following commands may only be used in the configuration file.
 
 *align_reset_auto* <true|false>
 	The default value is _true_. If _true_, alignment is reset when changing
-	focus to a window outside of the viewport. If _false_, alignment can only
-	be reset through *align reset*.
+	focus to a new window breaks the current alignment. If _false_, alignment
+	can only be reset through *align reset*.
 
 *animations* <animations-subcommands...>
 	Subcommands are:
@@ -71,6 +71,13 @@ The following commands may only be used in the configuration file.
 	*enabled* <yes|no>
 	Default value is _yes_. Enables/disables animations globally. See the
 	*animations_enable* command to enable/disable animations at run-time.
+
+	*crossfade* <yes|no>
+	Default value is _yes_. When a window changes size, its client sends new
+	content for it. If _yes_, the old content of the window fades into the new
+	one while the window is animated to its new size. It needs to keep the old
+	content of the window until the animation ends. If _no_, the old content
+	is discarded as soon as the new one arrives.
 
 	*style* <clip|scale>
 	Default is _scale_. _clip_ keeps the resolution of the client and clips the
@@ -125,16 +132,20 @@ The following commands may only be used in the configuration file.
 
 	*fade_in* enabled [duration] [var animation curve] [off animation curve]
 	Default is not defined, so it uses _default_ unless you set one up in your
-	config. It is the curve used to animate the opacity of a new window while
-	the *window_open* animation is happening, and only if it is enabled.
-	_duration_ will be ignored and assumed the same as the *window_open*
-	animation's.
+	config. It is the curve used to animate an increase in opacity, also including
+	that of a new window while the *window_open* animation is happening.
 
 	*fade_out* enabled [duration] [var animation curve] [off animation curve]
 	Default is not defined, so it uses _default_ unless you set one up in your
-	config. It is the curve used to animate the opacity of a closing window.
-	_duration_ will be ignored and assumed the same as the *default*
-	animation's.
+	config. It is the curve used to animate a decrease in opacity, also used
+	when a window is closing.
+
+	*gesture* enabled [duration] [var animation curve] [off animation curve]
+	Default is not defined, so it uses _default_ unless you set one up in your
+	config. It is the animation used when a scrolling gesture (touchpad, or
+	mouse with the middle button) ends, and windows move to their final
+	positions. A _spring_ (see below) continues with the velocity the windows
+	had when the gesture ended.
 
 	Format of an animation curve:
 
@@ -187,6 +198,39 @@ The following commands may only be used in the configuration file.
 	_order_ and _control_points_ work as in the _var_ case. But this time, the
 	points you will not include are: _(0, 0)_ (first) and _(1, 0)_ (last).
 
+	Other types of animation:
+
+	Instead of a duration and Bezier curves, any of the animations above can
+	be a spring or a decay. They do not have a fixed duration.
+
+	_enabled_ *spring* <response_ms> <damping_ratio>
+
+	The animation moves like a spring attached to the final value.
+	_response_ms_ is roughly the time the spring takes to get there, in
+	milliseconds. _damping_ratio_ says how much it bounces: with _1_ it gets
+	to the final value as fast as possible without going past it, with values
+	lower than _1_ it bounces past it and back, more times the lower the
+	value is, and with values higher than _1_ it approaches it slowly. If the
+	animation interrupts another one, or follows a gesture, a spring starts
+	with the velocity the animation had at that moment, instead of starting from
+	rest like a curve does. For example:
+
+```
+    window_move yes spring 350 0.8
+    gesture yes spring 400 1
+```
+
+	_enabled_ *decay* <rate>
+
+	The animation starts at its fastest and slows down like something
+	stopped by friction: every second, the distance left to the final value is
+	divided by _e_ (2.718...) _rate_ times. The higher the _rate_, the shorter
+	the animation. For example:
+
+```
+    window_size yes decay 12
+```
+
 *bar* [<bar-id>] <bar-subcommands...>
 	For details on bar subcommands, see *scroll-bar*(5).
 
@@ -212,6 +256,12 @@ The following commands may only be used in the configuration file.
 	Sets the length of the focus ring. The default value is _0_, which means
 	every window will be included. Values over _0_ set the length of the ring.
 
+*focus_ring_wrap* <true|false>
+	Enables wrapping the in the *focus_ring* command. Calling *focus_ring next*
+	on the last window of the ring focuses the first one, and calling
+	*focus_ring prev* on the first window focuses the last one.
+	Default value is _false_.
+
 *fullscreen_movefocus* <true|false> [follow|nofollow]
 	Default value is _true_ and _nofollow_.
 
@@ -233,6 +283,17 @@ The following commands may only be used in the configuration file.
 *gesture_scroll_fingers* <number>
 	Default is _3_. Number of fingers assigned to the scrolling gesture.
 
+*gesture_scroll_friction* <number>
+	Default is _0_, which disables it. With a value higher than _0_, a
+	scrolling gesture that ends while it is moving (a flick) continues and the
+	window that gets the focus is chosen from the position where the layout
+	would stop if friction slowed it down, instead of from the position where
+	the gesture left it. The value is the rate of that friction, the same as
+	the _rate_ of a _decay_ animation: the layout would travel its velocity (in
+	pixels per second) divided by this number. Lower values travel further;
+	try values between _3_ and _10_. It works best with a _spring_ for the
+	_gesture_ animation, which continues with the velocity of the flick.
+
 *gesture_scroll_sensitivity* <number>
 	Default is _1.0_. Increase if you want more sensitivity when using a swiping
 	device (trackpad). Changing the sign of the sensitivity modifies the
@@ -248,6 +309,11 @@ The following commands may only be used in the configuration file.
 	path relative to the parent config, and expands shell syntax (see
 	*wordexp*(3) for details). The same include file can only be included once;
 	subsequent attempts will be ignored.
+
+*infinite_speed_scale* <number>
+	Default is _1.0_. Multiplier for the speed of the viewport when it pans
+	following the pointer in the outer gaps of a workspace in infinite canvas
+	mode (see *set_mode*). _0_ disables panning with the pointer.
 
 *jump_labels_background* <color>
 	Default is _#00000000_ (transparent). Color of the background of the jump
@@ -286,12 +352,14 @@ The following commands may only be used in the configuration file.
 	("horizontal" layouts) or rows ("vertical" layouts).
 
 *layout_follow_output* yes|no
-	When enabled, moving a workspace to another output transposes its existing
+	When enabled, moving a workspace to another output (or to another
+	virtual output of the same output) transposes its existing
 	tiled columns/rows to the destination's layout and sets its insertion mode
 	to the same axis. Applies to manual moves, unplug evacuation and hotplug
 	restoration, including hidden workspaces. Floating windows are unchanged.
-	The destination uses *output layout_type*, then *default_orientation*, then
-	its aspect ratio. Default is _no_.
+	The destination uses *output layout_type* (overridden by the virtual
+	output's *layout_type*), then *default_orientation*, then its aspect
+	ratio. Default is _no_.
 
 *layout_default_width* <number>
 	Default is _0.5_. Sets the default width for new columns
@@ -311,6 +379,7 @@ The following commands may only be used in the configuration file.
 	arguments and meaning.
 
 	Default is _reorder_auto_ _after_ _focus_ _nocenter_horiz_ _nocenter_vert_
+	_nofloating_ _noinfinite_
 	and the mode will be given by the type of layout assigned to the output,
 	or its landscape/portrait configuration if none was assigned.
 
@@ -429,7 +498,7 @@ They are expected to be used with *bindsym* or at runtime through *scrollmsg*(1)
 	go back to automatic mode, you need to call _align_ reset.
 
 	See *align_reset_auto* for a configuration command to also reset alignment
-	when changing focus to a window outside of the viewport.
+	when changing focus to a new window would break the current alignment.
 
 	You can also center a window on your workspace using _middle_, it will
 	center its column, and also the window within the column.
@@ -488,6 +557,9 @@ They are expected to be used with *bindsym* or at runtime through *scrollmsg*(1)
 	_trilmark_ filters all the windows that are trailmarked in the current trail.
 	_visible_ shows only those windows that are completely visible.
 
+	Windows fade in or out when they become visible or hidden by a filter,
+	using the _fade_in_ and _fade_out_ animations.
+
 *fit_size* <h|v> <active|visible|all|toend|tobeg> <proportional|equal>
 	Allows re-fitting the columns (horizontal mode) or windows (vertical mode)
 	you want to the screen extents. It accepts an argument related to the
@@ -526,10 +598,13 @@ They are expected to be used with *bindsym* or at runtime through *scrollmsg*(1)
 	Moves focus to the parent of the focused container.
 
 *focus* output up|right|down|left
-	Moves focus to the next output in the specified direction.
+	Moves focus to the next output in the specified direction. When the
+	physical output is split into virtual outputs, a virtual output in that
+	direction takes precedence over another physical output.
 
 *focus* output <name>
-	Moves focus to the named output.
+	Moves focus to the named output. A virtual output can also be addressed
+	by its name.
 
 *focus* tiling
 	Sets focus to the last focused tiling container.
@@ -542,9 +617,10 @@ They are expected to be used with *bindsym* or at runtime through *scrollmsg*(1)
 
 *focus_ring* prev|next|first|last|set|remove
 	Navigate the focus ring. The focus ring stores windows in creation order.
-	You can manipulate the focus ring, changing the order or windows or removing
+	You can manipulate the focus ring, changing the order of windows or removing
 	them from the list. See *focus_ring_length* for an option to control the
-	size of the focus ring.
+	size of the focus ring and *focus_ring_wrap* to wrap around its ends when
+	navigating with _prev_ and _next_.
 
 	_prev_: focus the previous view in the focus ring.
 
@@ -711,9 +787,10 @@ set|plus|minus|toggle <amount>
 	included even when empty, and created only when selected. Numbered
 	workspaces are ordered numerically; named workspaces follow declaration
 	order, followed by undeclared existing names. Navigation wraps at the
-	ends and respects workspace output priorities. With no declared slots
-	on the output, up/left use _prev_on_output_ and down/right use
-	_next_on_output_. Floating, fullscreen and scratchpad containers behave
+	ends unless *workspace_switch_wrapping* is _no_, and respects workspace
+	output priorities. A split output is treated per virtual output. With no
+	declared slots on the output, up/left use _prev_on_output_ and
+	down/right use _next_on_output_. Floating, fullscreen and scratchpad containers behave
 	exactly like the plain directional move.
 	This is the shared fall-through behaviour Ciri carries natively as
 	_move-window-{up,down}-or-to-workspace-{up,down}_.
@@ -751,7 +828,7 @@ set|plus|minus|toggle <amount>
 	Moves the focused container to previously focused workspace.
 
 *move* [container|window] [to] output <name-or-id>|current
-	Moves the focused container to the specified output.
+	Moves the focused container to the specified (virtual) output.
 
 *move* [container|window] [to] output up|right|down|left
 	Moves the focused container to next output in the specified
@@ -761,16 +838,20 @@ set|plus|minus|toggle <amount>
 	Moves the focused container to the scratchpad.
 
 *move* workspace [to] output <name-or-id>|current
-	Moves the focused workspace to the specified output.
+	Moves the focused workspace to the specified (virtual) output.
 
 *move* workspace to [output] <name-or-id>|current
-	Moves the focused workspace to the specified output.
+	Moves the focused workspace to the specified (virtual) output.
 
 *move* workspace [to] output up|right|down|left
 	Moves the focused workspace to next output in the specified direction.
+	If the physical output is split, the workspace is moved to the virtual
+	output in that direction instead.
 
 *move* workspace to [output] up|right|down|left
 	Moves the focused workspace to next output in the specified direction.
+	If the physical output is split, the workspace is moved to the virtual
+	output in that direction instead.
 
 *nop* <comment>
 	A no operation command that can be used to override default behaviour. The
@@ -798,6 +879,10 @@ set|plus|minus|toggle <amount>
 	container to the other position.
 	2. If the current container is not pinned yet: it will replace the pinned
 	container, if any.
+
+	During a scrolling gesture (touchpad or mouse), the pinned container moves
+	with the rest of the layout. It goes back to its position when the gesture
+	ends.
 
 *reload*
 	Reloads the scroll config file and applies any changes. The config file is
@@ -876,9 +961,9 @@ set|plus|minus|toggle <amount>
 	to see where things are and move the active focus, or reposition windows.
 
 *scale_workspaces* enable|disable|toggle
-	This command will show a global overview where each output renders all its
-	workspaces. As in *scale_workspace*, you will be able to interact with
-	the windows normally.
+	This command will show a global overview where each output (or virtual
+	output) renders all its	workspaces. As in *scale_workspace*, you will be
+	able to interact with the windows normally.
 
 *scratchpad* show|jump
 	_show_ shows a window from the scratchpad. Repeatedly using this command will
@@ -936,7 +1021,7 @@ set|plus|minus|toggle <amount>
 *set_mode* [<h|v|t> <after|before|end|beg> <nofit|fitsplit|fitfraction>
 <focus|nofocus>
 <center_horiz|nocenter_horiz> <center_vert|nocenter_vert>
-<reorder_auto|noreorder_auto>]
+<reorder_auto|noreorder_auto> <floating|nofloating> <infinite|noinfinite>]
 	Modes and mode modifiers are per workspace.
 	At window creation time, scroll can apply several modifiers to the current
 	working mode (h/v). It supports extra arguments:
@@ -972,6 +1057,33 @@ set|plus|minus|toggle <amount>
 
 	_center_vert/nocenter_vert_: It will keep the active window centered
 	(or not) in its column.
+
+	_floating/nofloating_: floating windows mode, nofloating (default) or
+	floating. When floating is set, any window that gets mapped in this
+	workspace will be placed as a floating window instead of being tiled.
+	It only affects new windows, existing ones are left where they are, and
+	you can send any window back to the tiling layout with *floating disable*.
+	_for_window_ criteria are applied after this modifier, so they can still
+	send the window to tiling mode in a floating workspace. It also unlocks the
+	viewport of the workspace, like _infinite_ does.
+
+	_infinite/noinfinite_: infinite canvas mode, noinfinite (default) or
+	infinite. The viewport of a workspace is either locked or not. When it is
+	locked, scroll works as usual. When it is not, the workspace is an infinite
+	canvas. In infinite canvas mode, a pointer in the outer gaps of a workspace
+	pans the viewport (see *infinite_speed_scale*). Floating windows can be
+	placed anywhere in that infinite canvas, and focusing one of them will pan
+	the	viewport to show it. Floating windows are clipped to their (virtual)
+	output except while being dragged, so you can move them to another workspace
+
+	Scrolling gestures are also affected when the viewport is not locked. Focus
+	doesn't change (not even if *focus_follows_mouse* is true) until clicking
+	a window. In unlocked mode, scrolling with the floating modifier and mouse
+	middle button works like a swipe.
+
+	The viewport is unlocked when in _infinite_ or _floating_ mode, while
+	dragging a window or some application's content, or while a floating window
+	has focus. Otherwise, it is locked, and scroll works as usual.
 
 	You can skip any number of parameters when calling the command, and
 	their order doesn't matter.
@@ -1032,6 +1144,23 @@ set|plus|minus|toggle <amount>
 	focus unless it is moved to a different workspace or the second container
 	becomes fullscreen on the same workspace as the first container. In either
 	of those cases, the second container will gain focus.
+
+*tiling_drag_level* parent|child|cycle|<level>
+	Choose which container moves while dragging a tiling window with a pointing
+	device (see *tiling_drag*). Every drag begins with the window under the
+	pointer, which is level _0_. _parent_ selects the parent container, and
+	_child_	goes back to the active child. _cycle_ cycles the list. A number
+	directly selects that _level_.
+
+	The command only works while dragging, and it is useful in cases where your
+	pointing device doesn't have a scroll wheel or two buttons. A binding used
+	while dragging with the _floating_modifier_ needs to include its modifier.
+	For example:
+
+```
+	bindsym $mod+Ctrl+bracketleft tiling_drag_level parent
+	bindsym $mod+Ctrl+bracketright tiling_drag_level child
+```
 
 *title_format* <format>
 	Sets the format of window titles. The following placeholders may be used:
@@ -1107,6 +1236,10 @@ set|plus|minus|toggle <amount>
 
 	*toggle_size* saves the sizes of the affected windows when you call the
 	command so you can go back to them when toggling to normal mode again.
+
+	If you resize any window while in *toggle_size* mode, the new size will
+	stay when you leave the mode. Toggling *toggle_size* back on will re-apply
+	the requested sizes.
 
 *trail* new|prev|next|delete|clear|to_selection|number
 	Manages trails. A _trail_ is a path of trailmarks. A _trailmark_ is an
@@ -1562,14 +1695,17 @@ The default colors are:
 	When the _modifier_ key is held down, you may hold left click to move
 	windows, and right click to resize them. Setting _modifier_ to _none_
 	disables this feature. If _inverse_ is specified, left click is used for
-	resizing and right click for moving.
+	resizing and right click for moving. While dragging a tiling window, pressing
+	the other button cycles through the ancestors of the container to select
+	the source for the movement, see *tiling_drag*.
 
 *focus_follows_mouse* yes|no|always|full
 	If set to _yes_ (default value), moving your mouse over a window will focus
 	that window. If	set to _always_, the window under the cursor will always be
 	focused, even after switching between workspaces. If set to _full_,focusing
 	will only happen if the tiling window under the cursor is fully in the
-	viewport.
+	viewport. A window will not steal focus while moving or changing size unless
+	you explicitly click on it.
 
 *focus_on_window_activation* smart|urgent|focus|none
 	This option determines what to do when a client requests window activation.
@@ -1648,6 +1784,34 @@ The default colors are:
 	on the left-most container, the left border will be hidden, on the right-most
 	container, the right border, and so on.	Default is _none_.
 
+*import* <mode>
+	Make the bindings of binding mode _mode_ active in the current mode, with
+	lower precedence than its own. It can be used as a mode subcommand, or at
+	the top level of the config, in which case it imports to the _default_ mode.
+	When run as a command, imports to the active mode. A mode can import any
+	number of modes, with one *import* for each.
+
+	Imports are dynamic. They are updated with any modifications made to a
+	binding mode, even at run time.
+
+	In the config, an imported mode may be defined after the *import* statement.
+
+	Example:
+```
+		# Shared bindings, active in the default and resize modes
+		mode "lib" {
+			bindsym XF86AudioMute exec pactl set-sink-mute @DEFAULT_SINK@ toggle
+		}
+		import lib
+
+		mode "resize" {
+			import lib
+			bindsym h set_size h 0.25
+			bindsym l set_size h 0.75
+			bindsym Escape mode default
+		}
+```
+
 *input* <input_device> <input-subcommands...>
 	For details on input subcommands, see *scroll-input*(5).
 
@@ -1689,13 +1853,17 @@ The default colors are:
 
 *mode* [--pango_markup] <mode> <mode-subcommands...>
 	The only valid _mode-subcommands..._ are *bindsym*, *bindcode*,
-	*bindswitch*, and *set*. If _--pango_markup_ is given, then _mode_ will be
-	interpreted as pango markup.
+	*bindswitch*, *bindgesture*, *unbindsym*, *unbindcode*, *unbindswitch*,
+	*unbindgesture*, *import*, and *set*. If _--pango_markup_ is given, then
+	_mode_ will be interpreted as pango markup.
 
-*mouse_warping* output|container|none
+*mouse_warping* output|container|container_always|none
 	If _output_ is specified, the mouse will be moved to new outputs as you
 	move focus between them. If _container_ is specified, the mouse will be
-	moved to the middle of the container on switch. Default is _output_.
+	moved to the middle of the newly focused container, unless it is already
+	inside it. If _container_always_ is specified, the mouse will be moved to
+	the middle of the newly focused container even if it is already inside
+	it. _none_ disables mouse warping. Default is _output_.
 
 *no_focus* <criteria>
 	Prevents windows matching <criteria> from being focused automatically when
@@ -1746,6 +1914,13 @@ The default colors are:
 	the _floating_mod_ will also allow the container to be dragged. _toggle_
 	should not be used in the config file.
 
+	Dragging always begins with the window under the pointer. While dragging,
+	you can choose to move any of its ancestors instead. Scroll the mouse wheel
+	up to select the parent container and down to go back to the current one,
+	or click the other mouse button to cycle the list of ancestors. You can also
+	use the command	*tiling_drag_level* if you prefer to use a key binding.
+	The moving container is highlighted with the _client.selected_ color.
+
 *tiling_drag_threshold* <threshold>
 	Sets the threshold that must be exceeded for a container to be dragged by
 	its titlebar. This has no effect if _floating_mod_ is used or if
@@ -1786,6 +1961,77 @@ The default colors are:
 	state. Using _allow_ or _deny_ controls the window's ability to set itself
 	as urgent. By default, windows are allowed to set their own urgency.
 
+*virtual_output* [<name>] split [left|right|up|down|reset] [<fraction>] [<gap>]
+	Splits a virtual output, creating a new virtual output in the given
+	direction (_right_ by default). The original virtual output keeps a
+	_fraction_ (0.1-0.9) of the total size and its workspaces, except those
+	assigned to the new one (see *workspace* <name> output), leaving an empty
+	gap of integer _gap_ pixels between the two virtual	outputs. Each virtual
+	output has its own list of workspaces and its own independent layout. A
+	virtual output can be split again, so a physical output may contain any
+	number of virtual outputs whose combined area is the area of the physical
+	output.
+
+	Virtual outputs are named after their position. An output that is not
+	split has a single virtual output with the name of the physical output.
+	Splitting a virtual output _name_ creates _name_:0 (left or top) and
+	_name_:1 (right or bottom). For example, splitting _DP-2_ creates _DP-2:0_
+	and _DP-2:1_, and splitting _DP-2:1_ creates _DP-2:1:0_ and _DP-2:1:1_.
+	Virtual output names can be used in *focus output* and *move* commands,
+	and to assign workspaces with *workspace* <name> output.
+
+	When an output is disabled, its workspaces remember their virtual output,
+	and return to it when the output is enabled again.
+
+	Without a _name_, the command splits the virtual output of the focused
+	workspace. This cannot be used in the config file.
+
+	With a _name_, the split is stored, and it is applied whenever there is a
+	virtual output with that name: when the command runs, when its output is
+	enabled, and when the config is reloaded. This is the form to use in the
+	config file, where it can name outputs that are not connected yet, and 
+	virtual outputs created by other splits:
+
+```
+virtual_output DP-2 split right 0.6 10
+virtual_output DP-2:1 split down
+```
+
+	_reset_ undoes the split containing the virtual output, moving the
+	workspaces of the removed virtual outputs into the surviving one, which
+	takes the name of the split virtual output. It also forgets the splits
+	stored for that name and for the virtual outputs that were inside it,
+	until the config is reloaded. It cannot be used in the config file.
+
+*virtual_output* [<name>] toggle
+	Maximizes/restores the virtual output. When enabled, the active virtual
+	output takes the whole physical output, making the other virtual outputs
+	invisible. Focusing a workspace of a different virtual output makes that
+	virtual output the active one. _name_ is the name of the physical output or
+	one of its virtual outputs, by default the one of the focused workspace.
+	It cannot be used in the config file.
+
+*virtual_output* <name> layout_type horizontal|vertical
+	Sets the orientation of the layout for the workspaces created in this
+	virtual output, instead of the one of its output.
+
+*virtual_output* <name> layout_default_mode <set_mode arguments>
+	Overrides the global and output defaults for the initial mode modifiers
+	assigned to workspaces created in this virtual output. See the *set_mode*
+	command for arguments and meaning. The per-workspace *layout_default_mode*
+	command has priority.
+
+	Both options can be given in the same command. They work like the ones of
+	the *output* command (see *scroll-output*(5)), and they can be used in the
+	config file. They also apply to their children, split virtual outputs,
+	unless they have their own.
+
+```
+virtual_output DP-2 layout_type vertical layout_default_mode h
+virtual_output DP-2 split right
+virtual_output DP-2:1 layout_type horizontal
+```
+
 *workspace* [--no-auto-back-and-forth] [number] <[num:]name>
 	Switches to the specified workspace. The _num:_ portion of the name is
 	optional and will be used for ordering. If _num:_ is not given and
@@ -1805,7 +2051,12 @@ The default colors are:
 	if currently on the last workspace.
 
 *workspace* prev_on_output|next_on_output
-	Switches to the next workspace on the current output.
+	Switches to the next workspace on the current output. Virtual outputs are
+	treated like real outputs.
+
+*workspace_switch_wrapping* yes|no
+	When switching to next/previous workspace, wrap around when reaching
+	the first or last workspace on the current output. Defaults is _yes_.
 
 *workspace* back_and_forth
 	Switches to the previously focused workspace.
@@ -1823,7 +2074,11 @@ The default colors are:
 	Multiple outputs can be listed and the first available will be used. If the
 	workspace gets placed on an output further down the list and an output that
 	is higher on the list becomes available, the workspace will be moved to the
-	higher priority output.
+	higher priority output. An output can also be the name of a virtual output
+	(see *virtual_output*), for example _DP-2:1_. A virtual output becomes
+	available when a split or reset gives it that name, which also brings the
+	workspaces of its physical output that are assigned to it. The splits of
+	the config are applied before the output gets its workspaces.
 
 	This command does not affect existing workspaces. To move an existing
 	workspace, use the _move_ command in combination with the _workspace_
@@ -1831,15 +2086,16 @@ The default colors are:
 	to the workspace before moving).
 
 *workspace* <name> layout_default_mode <set_mode arguments>
-	Overrides the global and output defaults for the initial mode modifiers
-	assigned when this workspace is created. See the *set_mode* command for
-	arguments and meaning.
+	Overrides the global, output and virtual output defaults for the initial
+	mode modifiers assigned when this workspace is created. See the *set_mode*
+	command for arguments and meaning.
 
 	There is also a global command *layout_default_mode*, that affects all
 	workspaces, and another	per-output *layout_default_mode* command that only
 	affects that ourput's workspaces.
 
 	Default is _reorder_auto_ _after_ _focus_ _nocenter_horiz_ _nocenter_vert_
+	_nofloating_ _noinfinite_
 	and the mode will be given by the type of layout assigned to the output,
 	or its landscape/portrait configuration if none was assigned.
 
@@ -1887,8 +2143,8 @@ scroll.add_callback("workspace_create", on_create_ws, nil)
 set $lua_scripts /home/xxxx/.config/scroll/scripts
 
 # Examples
-# split workspace 1 as soon as it gets created
-lua $lua_scripts/workspace_exec.lua 1 workspace split v 0.5
+# split the virtual output of workspace 1 as soon as it gets created
+lua $lua_scripts/workspace_exec.lua 1 virtual_output split right 0.5
 # open a kitty terminal every time terminal 1 is created
 lua $lua_scripts/workspace_exec.lua 1 exec kitty
 ```
@@ -1899,19 +2155,6 @@ lua $lua_scripts/workspace_exec.lua 1 exec kitty
 	workspace names are swapped, leaving the containers where they are. This is
 	useful if you just want to re-organize your workspace names. See the
 	*rename* command if you just want to rename a workspace.
-
-*workspace* split [h|v|reset] [<fraction>] [<gap>]
-	Splits the current workspace horizontally (_h_) or vertically (_v_), and the
-	original workspace retains a _fraction_ (0.1-0.9) of the total size, leaving
-	an empty gap of integer _gap_ pixels between the two new workspaces.
-	The two workspaces have independent layouts.
-	A workspace can only be split once, so there can only be at most two visible
-	workspaces per output.
-	_reset_ undoes the split, making each of the workspaces use the full output
-	again.
-	If you call the command on an already split workspace, it will apply the
-	new parameters, also setting the active workspace 'left' (if _v_) or 'top'
-	(if _h_ splitting).
 
 *workspace_auto_back_and_forth* yes|no
 	When _yes_, repeating a workspace switch command will switch back to the
@@ -2345,14 +2588,19 @@ local process_data = scroll.exec_process("kitty")
 	The keys of that table are "x", "y", "width" and "height", and the values
 	are floating point numbers.
 
-
 *container_get_animated_geometry(container)*
-	Returns a table with the _container_'s animated geometry (in layout coordinates),
-	or *nil* if the container is invalid.
-	This reflects the current animated position and size if an animation is running.
-	The keys of that table are "x", "y", "width" and "height", and the values
-	are floating point numbers.
+	Returns a table with the _container_'s animated geometry (in layout
+	coordinates), or *nil* if the container is invalid.
+	This reflects the current animated position and size if an animation is
+	running. The keys of that table are "x", "y", "width" and "height", and the
+	values are floating point numbers.
 
+*container_get_animated_values(container)*
+	Returns a table with the _container_'s animated variable values, or *nil*
+	if the container is invalid.
+	This reflects the current animated position and size if an animation is
+	running. The keys of that table are "x", "y", "width", "height" (floating
+	point values), and "animating" if the variable is currently animating.
 
 *container_get_fullscreen_mode(container)*
 	Returns a string with the _fullscreen_ state for _container_. Values can be
@@ -2425,6 +2673,10 @@ local process_data = scroll.exec_process("kitty")
 
 	_center_vertical_: true|false
 
+	_floating_: true|false
+
+	_infinite_: true|false
+
 *workspace_set_mode(workspace, modifiers)*
 	Sets the mode _modifiers_ for _workspace_. The _modifiers_ table can
 	override any number of modifiers. The keys and values that table can include
@@ -2442,6 +2694,10 @@ local process_data = scroll.exec_process("kitty")
 
 	_center_vertical_: true|false
 
+	_floating_: true|false
+
+	_infinite_: true|false
+
 *workspace_get_layout_type(workspace)*
 	Returns the layout type, _"horizontal"_ or _"vertical"_.
 
@@ -2458,18 +2714,6 @@ local process_data = scroll.exec_process("kitty")
 *workspace_get_pin(workspace)*
 	Returns the _workspace's_ pinned container ID, or nil if none.
 
-*workspace_get_split(workspace)*
-	Returns a table with the split state for _workspace_. The
-	keys and values of that table are:
-
-	_split_: "none"|"top"|"bottom"|"left"|"right"
-
-	_fraction_: number
-
-	_gap_: integer number
-
-	_sibling_: the sibling workspace's ID
-
 *workspace_get_output(workspace)*
 	Returns the _workspace's_ output ID, or nil if none.
 
@@ -2485,8 +2729,84 @@ local process_data = scroll.exec_process("kitty")
 *output_get_workspaces(output)*
 	Returns an array with all the existing workspaces assigned to _output_.
 
+*output_get_virtual_outputs(output)*
+	Returns an array with a table describing every virtual output of _output_.
+	The internal nodes of the split tree, which only describe a split and hold
+	no workspaces, are not included. An invalid _output_, or an output without
+	virtual outputs, returns an empty array. The keys and values of each table
+	are:
+
+	_name_: the virtual output's name
+
+	_visible_: true if the virtual output is currently visible
+
+	_active_: true if this is the active virtual output of _output_
+
+	_rect_: effective geometry, a table with _x_, _y_, _width_ and _height_
+	fields in layout coordinates. When the physical output is maximized, the
+	active virtual output covers the whole physical output
+
+	_split_rect_: the same geometry without the maximize override
+
+	_usable_rect_: the virtual output's usable area
+
+	_workspaces_: an array with the IDs of its workspaces
+
+	_workspace_names_: an array with the names of its workspaces
+
+	_active_workspace_: the ID of its active workspace, or nil
+
+	_maximized_: true when _maximize_virtual_output_ is enabled on _output_
+
 *root_get_outputs()*
 	Returns an array with all the outputs (displays).
+
+*root_get_spaces()*
+	Returns an array with the names of all the existing spaces.
+
+*space_get(name)*
+	Returns a table describing the space _name_, as returned by
+	_root_get_spaces()_, or nil if it doesn't exist. The table contains the
+	same data as each space in the reply of the IPC _GET_SPACES_ message (see
+	*scroll-ipc*(7)):
+
+	_name_: the name of the space
+
+	_layout_: the original layout of the space
+
+	_tiling_: an array with the space's tiling containers
+
+	_floating_: an array with the space's floating containers
+
+	Each space container is a table with these keys and values:
+
+	_layout_: "horizontal", "vertical" or "none"
+
+	_x_, _y_, _width_, _height_: the saved geometry. For tiling containers,
+	in layout coordinates. For floating containers, as fractions of the
+	output's size, relative to the output's origin
+
+	_width_fraction_, _height_fraction_: the fraction of the viewport size
+	the container occupies
+
+	_focused_: true if this is the container that was focused when the space
+	was saved
+
+	_focused_inactive_: true if this is the focused inactive child of its
+	parent container
+
+	_children_: if the container has children, an array with them
+
+	_view_: if the container is a leaf, a table describing its view, with
+	keys _con_id_ (the ID of the view's container, nil if the view was
+	unmapped after saving the space), _app_id_ (Wayland) or _class_
+	(XWayland), _title_ and _content_scale_
+
+*space_get_json(name)*
+	Returns a string with the JSON description of the space _name_, the same
+	object returned for it by the IPC _GET_SPACES_ message and described in
+	_space_get(name)_, or nil if it doesn't exist. Unlike _space_get(name)_,
+	unmapped views have an explicit _"con_id": null_.
 
 *scratchpad_get_containers()*
 	Returns an array with all the containers in the scratchpad.
@@ -2550,6 +2870,15 @@ local process_data = scroll.exec_process("kitty")
 
 	This function returns an _id_ you need to store if you want to be able to
 	remove the callback later.
+
+	Callbacks can run any command, so they are never called while the
+	compositor is in the middle of an operation. They run as soon as the
+	operation that caused their event is complete. If it was a command, that
+	is before the next command of its list; if it was *command* or another
+	function of this API, before the function returns. "view_map" callbacks
+	run when the *for_window* rules of the new window have been applied,
+	before it gets focus, and "view_unmap" and "close" IPC event callbacks
+	while the window still exists.
 
 *remove__callback(id)*
 	Removes a callback set earlier using *add_callback*. _id_ is the unique

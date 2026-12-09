@@ -262,15 +262,19 @@ static struct wlr_render_pass *gles2_begin_buffer_pass(struct wlr_renderer *wlr_
 
 	struct wlr_gles2_buffer *buffer = gles2_buffer_get_or_create(renderer, wlr_buffer);
 	if (!buffer) {
-		return NULL;
+		goto error;
 	}
 
 	struct wlr_gles2_render_pass *pass = begin_gles2_buffer_pass(buffer,
 		&prev_ctx, timer, options->signal_timeline, options->signal_point);
 	if (!pass) {
-		return NULL;
+		goto error;
 	}
 	return &pass->base;
+
+error:
+	wlr_egl_restore_context(&prev_ctx);
+	return NULL;
 }
 
 GLuint wlr_gles2_renderer_get_buffer_fbo(struct wlr_renderer *wlr_renderer,
@@ -307,7 +311,10 @@ static struct wlr_render_timer *gles2_render_timer_create(struct wlr_renderer *w
 	timer->renderer = renderer;
 
 	struct wlr_egl_context prev_ctx;
-	wlr_egl_make_current(renderer->egl, &prev_ctx);
+	if (!wlr_egl_make_current(renderer->egl, &prev_ctx)) {
+		free(timer);
+		return NULL;
+	}
 	renderer->procs.glGenQueriesEXT(1, &timer->id);
 	wlr_egl_restore_context(&prev_ctx);
 
@@ -319,7 +326,9 @@ static int gles2_get_render_time(struct wlr_render_timer *wlr_timer) {
 	struct wlr_gles2_renderer *renderer = timer->renderer;
 
 	struct wlr_egl_context prev_ctx;
-	wlr_egl_make_current(renderer->egl, &prev_ctx);
+	if (!wlr_egl_make_current(renderer->egl, &prev_ctx)) {
+		return -1;
+	}
 
 	GLint64 disjoint;
 	renderer->procs.glGetInteger64vEXT(GL_GPU_DISJOINT_EXT, &disjoint);
@@ -566,9 +575,6 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
 		return NULL;
 	}
 
-	renderer->exts.EXT_read_format_bgra =
-		check_gl_ext(exts_str, "GL_EXT_read_format_bgra");
-
 	renderer->exts.EXT_texture_type_2_10_10_10_REV =
 		check_gl_ext(exts_str, "GL_EXT_texture_type_2_10_10_10_REV");
 
@@ -577,6 +583,9 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
 
 	renderer->exts.EXT_texture_norm16 =
 		check_gl_ext(exts_str, "GL_EXT_texture_norm16");
+
+	renderer->exts.NV_pack_subimage =
+		check_gl_ext(exts_str, "GL_NV_pack_subimage");
 
 	if (check_gl_ext(exts_str, "GL_KHR_debug")) {
 		renderer->exts.KHR_debug = true;

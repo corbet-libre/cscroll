@@ -181,6 +181,32 @@ static bool output_pick_cursor_format(struct wlr_output *output,
 	return output_pick_format(output, display_formats, format, DRM_FORMAT_ARGB8888);
 }
 
+/**
+ * Converts between wlr_output_cursor's orientation and the orientation of the
+ * buffer passed to output->impl->set_cursor.
+ *
+ * The conversion is the same in both directions.
+ */
+static void output_cursor_transform_coords(const struct wlr_output_cursor *cursor,
+		int *width, int *height) {
+	wlr_output_transform_coords(cursor->output->transform, width, height);
+}
+
+/**
+ * Converts from wlr_output_cursor's hotspot/width/height coordinate space to
+ * the coordinate space of the buffer passed to output->impl->set_cursor.
+ */
+static void output_cursor_to_hardware_buffer_coords(const struct wlr_output_cursor *cursor,
+		const struct wlr_buffer *hardware_buffer, struct wlr_box *box) {
+	int width = hardware_buffer->width;
+	int height = hardware_buffer->height;
+	// wlr_box_transform expects pre-transform dimensions
+	output_cursor_transform_coords(cursor, &width, &height);
+
+	wlr_box_transform(box, box, wlr_output_transform_invert(cursor->output->transform),
+		width, height);
+}
+
 static struct wlr_buffer *render_cursor_buffer(struct wlr_output_cursor *cursor) {
 	struct wlr_output *output = cursor->output;
 
@@ -193,8 +219,11 @@ static struct wlr_buffer *render_cursor_buffer(struct wlr_output_cursor *cursor)
 	struct wlr_renderer *renderer = output->renderer;
 	assert(allocator != NULL && renderer != NULL);
 
+	// buffer dimensions
 	int width = cursor->width;
 	int height = cursor->height;
+	output_cursor_transform_coords(cursor, &width, &height);
+
 	if (output->impl->get_cursor_sizes) {
 		// Apply hardware limitations on buffer size
 		size_t sizes_len = 0;
@@ -208,7 +237,7 @@ static struct wlr_buffer *render_cursor_buffer(struct wlr_output_cursor *cursor)
 		bool found = false;
 		for (size_t i = 0; i < sizes_len; i++) {
 			struct wlr_output_cursor_size size = sizes[i];
-			if ((int)texture->width <= size.width && (int)texture->height <= size.height) {
+			if (width <= size.width && height <= size.height) {
 				width = size.width;
 				height = size.height;
 				found = true;
@@ -217,9 +246,8 @@ static struct wlr_buffer *render_cursor_buffer(struct wlr_output_cursor *cursor)
 		}
 
 		if (!found) {
-			wlr_log(WLR_DEBUG, "Cursor texture too large (%dx%d), "
-				"exceeds hardware limitations", texture->width,
-				texture->height);
+			wlr_log(WLR_DEBUG, "Cursor too large (%dx%d), "
+				"exceeds hardware limitations", width, height);
 			return NULL;
 		}
 	}
@@ -252,8 +280,7 @@ static struct wlr_buffer *render_cursor_buffer(struct wlr_output_cursor *cursor)
 		.width = cursor->width,
 		.height = cursor->height,
 	};
-	wlr_box_transform(&dst_box, &dst_box, wlr_output_transform_invert(output->transform),
-		buffer->width, buffer->height);
+	output_cursor_to_hardware_buffer_coords(cursor, buffer, &dst_box);
 
 	struct wlr_buffer_pass_options options = {
 		.color_transform = cursor->color_transform,
@@ -310,13 +337,12 @@ static bool output_cursor_attempt_hardware(struct wlr_output_cursor *cursor) {
 		}
 	}
 
-	struct wlr_box hotspot = {
-		.x = cursor->hotspot_x,
-		.y = cursor->hotspot_y,
-	};
-	wlr_box_transform(&hotspot, &hotspot,
-		wlr_output_transform_invert(output->transform),
-		buffer ? buffer->width : 0, buffer ? buffer->height : 0);
+	struct wlr_box hotspot = {0};
+	if (buffer != NULL) {
+		hotspot.x = cursor->hotspot_x;
+		hotspot.y = cursor->hotspot_y;
+		output_cursor_to_hardware_buffer_coords(cursor, buffer, &hotspot);
+	}
 
 	bool ok = output_set_hardware_cursor(output, buffer, hotspot.x, hotspot.y);
 	wlr_buffer_unlock(buffer);
@@ -326,14 +352,18 @@ static bool output_cursor_attempt_hardware(struct wlr_output_cursor *cursor) {
 	return ok;
 }
 
-bool wlr_output_cursor_set_buffer(struct wlr_output_cursor *cursor,
-		struct wlr_buffer *buffer, int32_t hotspot_x, int32_t hotspot_y) {
+bool output_cursor_set_buffer_scaled(struct wlr_output_cursor *cursor,
+		struct wlr_buffer *buffer, int32_t hotspot_x, int32_t hotspot_y,
+		float image_scale) {
 	struct wlr_renderer *renderer = cursor->output->renderer;
 	assert(renderer != NULL);
 
 	struct wlr_texture *texture = NULL;
 	struct wlr_fbox src_box = {0};
-	int dst_width = 0, dst_height = 0;
+	// The buffer has image_scale times the resolution of a buffer for the
+	// output scale, so its logical size and hotspot are reduced accordingly
+	double scale = cursor->output->scale * image_scale;
+	double dst_width = 0, dst_height = 0;
 	if (buffer != NULL) {
 		texture = wlr_texture_from_buffer(renderer, buffer);
 		if (texture == NULL) {
@@ -345,16 +375,21 @@ bool wlr_output_cursor_set_buffer(struct wlr_output_cursor *cursor,
 			.height = texture->height,
 		};
 
-		dst_width = texture->width / cursor->output->scale;
-		dst_height = texture->height / cursor->output->scale;
+		dst_width = (double)texture->width / scale;
+		dst_height = (double)texture->height / scale;
 	}
 
-	hotspot_x /= cursor->output->scale;
-	hotspot_y /= cursor->output->scale;
+	double dst_hotspot_x = (double)hotspot_x / scale;
+	double dst_hotspot_y = (double)hotspot_y / scale;
 
 	return output_cursor_set_texture(cursor, texture, true, &src_box,
-		dst_width, dst_height, WL_OUTPUT_TRANSFORM_NORMAL, hotspot_x, hotspot_y,
+		dst_width, dst_height, WL_OUTPUT_TRANSFORM_NORMAL, dst_hotspot_x, dst_hotspot_y,
 		NULL, 0);
+}
+
+bool wlr_output_cursor_set_buffer(struct wlr_output_cursor *cursor,
+		struct wlr_buffer *buffer, int32_t hotspot_x, int32_t hotspot_y) {
+	return output_cursor_set_buffer_scaled(cursor, buffer, hotspot_x, hotspot_y, 1.0f);
 }
 
 static void output_cursor_handle_renderer_destroy(struct wl_listener *listener,
@@ -366,8 +401,8 @@ static void output_cursor_handle_renderer_destroy(struct wl_listener *listener,
 
 bool output_cursor_set_texture(struct wlr_output_cursor *cursor,
 		struct wlr_texture *texture, bool own_texture, const struct wlr_fbox *src_box,
-		int dst_width, int dst_height, enum wl_output_transform transform,
-		int32_t hotspot_x, int32_t hotspot_y,
+		double dst_width, double dst_height, enum wl_output_transform transform,
+		double hotspot_x, double hotspot_y,
 		struct wlr_drm_syncobj_timeline *wait_timeline, uint64_t wait_point) {
 	if (texture == NULL && !cursor->enabled) {
 		// Cursor is still disabled, do nothing
@@ -382,8 +417,8 @@ bool output_cursor_set_texture(struct wlr_output_cursor *cursor,
 
 	cursor->enabled = texture != NULL;
 	if (texture != NULL) {
-		cursor->width = (int)roundf(dst_width * output->scale * cursor->scale);
-		cursor->height = (int)roundf(dst_height * output->scale * cursor->scale);
+		cursor->width = (int)round(dst_width * output->scale * cursor->scale);
+		cursor->height = (int)round(dst_height * output->scale * cursor->scale);
 		cursor->src_box = *src_box;
 		cursor->transform = transform;
 	} else {
@@ -391,8 +426,8 @@ bool output_cursor_set_texture(struct wlr_output_cursor *cursor,
 		cursor->height = 0;
 	}
 
-	cursor->hotspot_x = (int)roundf(hotspot_x * output->scale);
-	cursor->hotspot_y = (int)roundf(hotspot_y * output->scale);
+	cursor->hotspot_x = (int)round(hotspot_x * output->scale * cursor->scale);
+	cursor->hotspot_y = (int)round(hotspot_y * output->scale * cursor->scale);
 
 	output_cursor_update_visible(cursor);
 

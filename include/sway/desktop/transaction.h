@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <wlr/types/wlr_scene.h>
+#include "sway/desktop/animate.h"
 
 /**
  * Transactions enable us to perform atomic layout updates.
@@ -24,6 +25,8 @@
 struct sway_transaction;
 struct sway_transaction_instruction;
 struct sway_view;
+struct sway_container;
+struct sway_output;
 struct sway_workspace;
 
 /**
@@ -38,22 +41,32 @@ void transaction_commit_dirty(void);
  */
 void transaction_commit_dirty_client(void);
 
-/*
- * Same as transaction_commit_dirty, but signalling this transaction can be
- * delayed until the current animation finishes.
+/**
+ * Schedule a transaction commit to happen when the current event handler ends.
+ * If code that runs within other operations commits a transaction, it could
+ * cause nodes it is still using to be freed (for example, dragging a window
+ * that closes in the middle of the drag).
  */
-void transaction_commit_dirty_delayed(void);
+void transaction_schedule_commit(void);
 
 /**
- * Notify the transaction system a delayed transaction may be processed.
+ * Set the type of animation for the next transaction commit. It is the default
+ * animation if not set.
+ *
+ * A commit may be added to a transaction that is waiting to be committed.
+ * That transaction then takes the type, unless it is the default one: the
+ * last commit that asks for a type decides.
+ *
+ * ANIMATION_DISABLED stops the animation of the geometry, and leaves the
+ * fades running. transaction_disable_animations() stops both.
  */
-void transaction_commit_delayed(void);
+void transaction_set_animation(enum sway_animation_type type);
 
 /**
- * The same as transaction_commit_dirty(), but disabling all animations for
- * the transaction
+ * If `disable` is true, no commit is animated until called again with
+ * `disable` false
  */
-void transaction_commit_dirty_disable_animations(void);
+void transaction_disable_animations(bool disable);
 
 /**
  * Notify the transaction system that a view is ready for the new layout.
@@ -81,27 +94,21 @@ bool transaction_notify_view_ready_by_geometry(struct sway_view *view,
 void arrange_popups(struct wlr_scene_tree *popups);
 
 /**
- * Sets the default animation callbacks
+ * For continuous animations, make the animated positions of a floating
+ * container follow its pending position instead of animating to it.
+ * Call track for every intermediate transition, and untrack before committing
+ * the transaction that leaves them in their final positions.
+ * Untrack needs to be called for those positions to be released for animation
+ * again.
  */
-void config_default_animation_callbacks();
+void transaction_track_container(struct sway_container *con);
+void transaction_untrack_container(struct sway_container *con);
 
 /**
- * Destroy transaction
+ * Update the scene graph with the current values of the animated variables of
+ * the nodes of an output, or for every output.
  */
-void transaction_destroy(struct sway_transaction *transaction);
-
-/**
- * Re-arrange the pending positions of a workspace's tiling containers.
- *
- * Container positions are assigned when a transaction is committed. When
- * the workspace has uncommitted changes (e.g. a container was moved to it
- * within the same transaction), the pending positions of the affected
- * containers are still stale. This function brings the workspace's pending
- * state (sizes and positions) up to date synchronously, without committing
- * a transaction. It is used to compute animations that depend on the final
- * positions (e.g. the workspace switch animation) when the layout changed
- * within the same transaction.
- */
-void transaction_workspace_arrange(struct sway_workspace *workspace);
+void transaction_animate_output(struct sway_output *output);
+void transaction_animate_outputs(void);
 
 #endif

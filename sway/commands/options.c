@@ -64,6 +64,16 @@ struct cmd_results *cmd_workspace_next_on_output_create_empty(int argc, char **a
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }
 
+struct cmd_results *cmd_workspace_switch_wrapping(int argc, char **argv) {
+	struct cmd_results *error = NULL;
+	if ((error = checkarg(argc, "workspace_switch_wrapping", EXPECTED_EQUAL_TO, 1))) {
+		return error;
+	}
+
+	config->workspace_switch_wrapping = parse_boolean(argv[0], config->workspace_switch_wrapping);
+	return cmd_results_new(CMD_SUCCESS, NULL);
+}
+
 struct cmd_results *cmd_xdg_activation_force(int argc, char **argv) {
 	struct cmd_results *error =
 		checkarg(argc, "xdg_activation_force", EXPECTED_EQUAL_TO, 1);
@@ -135,5 +145,21 @@ struct cmd_results *cmd_snap_border_overlap(int argc, char **argv) {
 		return error;
 	}
 	config->snap_border_overlap = parse_boolean(argv[0], config->snap_border_overlap);
+	return cmd_results_new(CMD_SUCCESS, NULL);
+}
+
+struct cmd_results *cmd_infinite_speed_scale(int argc, char **argv) {
+	struct cmd_results *error =
+		checkarg(argc, "infinite_speed_scale", EXPECTED_EQUAL_TO, 1);
+	if (error) {
+		return error;
+	}
+	char *end;
+	const double scale = strtod(argv[0], &end);
+	if (end == argv[0] || *end || scale < 0.0) {
+		return cmd_results_new(CMD_INVALID,
+			"Expected 'infinite_speed_scale <number>', 0 or higher");
+	}
+	config->infinite_speed_scale = scale;
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }

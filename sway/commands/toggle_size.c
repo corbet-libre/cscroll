@@ -9,14 +9,18 @@
 #include "sway/tree/view.h"
 #include "sway/tree/workspace.h"
 #include "sway/tree/layout.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
+#include "sway/desktop/transaction.h"
 
 static const double EPSILON = 0.0001;
 
 static struct cmd_results *toggle_size(enum sway_toggle_size mode, double width_fraction,
 		double height_fraction) {
-	struct sway_container * current = config->handler_context.container;
 	struct sway_workspace *workspace = config->handler_context.workspace;
+	if (!workspace) {
+		return cmd_results_new(CMD_INVALID, "toggle_size active|all need an active workspace");
+	}
+	struct sway_container * current = config->handler_context.container;
 	enum sway_toggle_size old_mode = layout_toggle_size_mode(workspace);
 	double old_width = layout_toggle_size_width_fraction(workspace);
 	double old_height = layout_toggle_size_height_fraction(workspace);
@@ -31,7 +35,7 @@ static struct cmd_results *toggle_size(enum sway_toggle_size mode, double width_
 		}
 	}
 
-	animation_set_type(ANIMATION_WINDOW_SIZE);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
 
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }
@@ -72,7 +76,7 @@ struct cmd_results *cmd_toggle_size(int argc, char **argv) {
 		if (!current) {
 			return cmd_results_new(CMD_INVALID, "toggle_size this needs an active container");
 		}
-		animation_set_type(ANIMATION_WINDOW_SIZE);
+		transaction_set_animation(ANIMATION_WINDOW_SIZE);
 		layout_toggle_size_container(current, width_fraction, height_fraction);
 		return cmd_results_new(CMD_SUCCESS, NULL);
 	}

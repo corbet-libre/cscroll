@@ -620,10 +620,8 @@ static void ipc_get_workspaces_callback(struct sway_workspace *workspace,
 			json_object_new_boolean(focused));
 	json_object_array_add((json_object *)data, workspace_json);
 
-	focused_ws = output_get_active_workspace(workspace->output);
-	bool visible = workspace == focused_ws;
 	json_object_object_add(workspace_json, "visible",
-			json_object_new_boolean(visible));
+			json_object_new_boolean(workspace_is_visible_settled(workspace)));
 }
 
 static void ipc_get_marks_callback(struct sway_container *con, void *data) {
@@ -997,18 +995,8 @@ void ipc_client_handle_command(struct ipc_client *client, uint32_t payload_lengt
 
 	case IPC_GET_BINDINGS:
 	{
-		struct sway_mode *mode = NULL;
-		if (strlen(buf) > 0) {
-			for (int i = 0; i < config->modes->length; i++) {
-				struct sway_mode *m = config->modes->items[i];
-				if (strcmp(buf, m->name) == 0) {
-					mode = m;
-					break;
-				}
-			}
-		} else {
-			mode = config->current_mode;
-		}
+		struct sway_mode *mode = strlen(buf) > 0 ? mode_find(buf)
+			: config->current_mode;
 		if (!mode) {
 			const char *error = "{ \"success\": false, \"error\": \"No binding mode with that name\" }";
 			ipc_send_reply(client, payload_type, error,
@@ -1025,6 +1013,7 @@ void ipc_client_handle_command(struct ipc_client *client, uint32_t payload_lengt
 	case IPC_LUA_EVAL:
 	{
 		json_object *resp = lua_eval(buf);
+		transaction_commit_dirty();
 		const char *json_string = json_object_to_json_string(resp);
 		ipc_send_reply(client, payload_type, json_string, (uint32_t)strlen(json_string));
 		json_object_put(resp);

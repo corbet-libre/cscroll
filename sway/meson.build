@@ -17,7 +17,15 @@ sway_sources = files(
 	'xdg_activation_v1.c',
 	'xdg_decoration.c',
 
-	'desktop/animation.c',
+	'animation/bezier.c',
+	'animation/clock.c',
+	'animation/decay.c',
+	'animation/group.c',
+	'animation/manager.c',
+	'animation/spring.c',
+	'animation/variable.c',
+
+	'desktop/animate.c',
 	'desktop/idle_inhibit_v1.c',
 	'desktop/layer_shell.c',
 	'desktop/output.c',
@@ -133,6 +141,7 @@ sway_sources = files(
 	'commands/swaynag_command.c',
 	'commands/swap.c',
 	'commands/tiling_drag.c',
+	'commands/tiling_drag_level.c',
 	'commands/tiling_drag_threshold.c',
 	'commands/title_align.c',
 	'commands/title_format.c',
@@ -143,6 +152,7 @@ sway_sources = files(
 	'commands/trail.c',
 	'commands/unmark.c',
 	'commands/urgent.c',
+	'commands/virtual_output.c',
 	'commands/workspace.c',
 	'commands/workspace_layout.c',
 	'commands/ws_auto_back_and_forth.c',
@@ -238,6 +248,7 @@ sway_sources = files(
 	'tree/arrange.c',
 	'tree/container.c',
 	'tree/node.c',
+	'tree/filter.c',
 	'tree/root.c',
 	'tree/view.c',
 	'tree/workspace.c',
@@ -247,6 +258,7 @@ sway_sources = files(
 	'tree/scene.c',
 	'tree/scene/debug.c',
 	'tree/focus_ring.c',
+	'tree/virtual_output.c',
 
 	'protocol/xdg_output_v1.c',
 )

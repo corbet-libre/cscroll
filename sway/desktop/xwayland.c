@@ -52,12 +52,10 @@ static struct sway_view *get_node_coords(struct wlr_xwayland_surface *xsurface, 
 	if (view && view->container) {
 		struct sway_container *con = view->container;
 		struct sway_workspace *ws = con->pending.workspace;
-		double scale = -1.0;
-		double ws_scale = 1.0;
-		if (layout_scale_enabled(ws)) {
-			scale = layout_scale_get(ws);
-			ws_scale = scale;
-		}
+		// X11 views are screen position dependent
+		struct sway_layout_transform transform;
+		layout_transform_container_get(con, false, &transform);
+		double scale = transform.scale;
 		if (view_is_content_scaled(view)) {
 			float content_scale = view_get_content_scale(view);
 			scale = scale > 0.0 ? scale * content_scale : content_scale;
@@ -74,23 +72,10 @@ static struct sway_view *get_node_coords(struct wlr_xwayland_surface *xsurface, 
 			xsurf_y = xsurface->y;
 		}
 		if (scale > 0.0) {
-			x = con->pending.content_x + (xsurf_x - con->pending.content_x) * scale;
-			y = con->pending.content_y + (xsurf_y - con->pending.content_y) * scale;
-
-			if (container_is_floating(con)) {
-				// When we scale the workspace, this is how floating windows are
-				// manipulated in arrage_workspace_floating() to have their virtual
-				// workspace centered.
-				const double minx = ws->output->lx + 0.5 * ws->output->width * (1.0 - ws_scale);
-				const double miny = ws->output->ly + 0.5 * ws->output->height * (1.0 - ws_scale);
-				const double cx = minx + ws_scale * (con->pending.x - ws->output->lx);
-				const double cy = miny + ws_scale * (con->pending.y - ws->output->ly);
-				const double coffsetx = cx - con->pending.x;
-				const double coffsety = cy - con->pending.y;
-
-				x += coffsetx;
-				y += coffsety;
-			}
+			double cx = con->pending.content_x, cy = con->pending.content_y;
+			layout_transform_point(&transform, &cx, &cy);
+			x = cx + (xsurf_x - cx) * scale;
+			y = cy + (xsurf_y - cy) * scale;
 		} else {
 			x = xsurf_x;
 			y = xsurf_y;
@@ -154,8 +139,8 @@ static void unmanaged_handle_map(struct wl_listener *listener, void *data) {
 		struct sway_workspace *workspace =
 			view && view->container && view->container->pending.workspace ?
 			view->container->pending.workspace : NULL;
-		surface->surface_scene->buffer->node.info.workspace =
-			layout_overview_workspaces_enabled() ? workspace : NULL;
+		wlr_scene_node_info_set_workspace(&surface->surface_scene->buffer->node,
+			layout_overview_workspaces_enabled() ? workspace : NULL);
 
 		wlr_scene_node_set_position(&surface->surface_scene->buffer->node,
 			round(x), round(y));
@@ -357,6 +342,31 @@ static uint32_t get_int_prop(struct sway_view *view, enum sway_view_prop prop) {
 	}
 }
 
+void view_get_xwayland_position(struct sway_view *view, double lx, double ly,
+		int *x, int *y) {
+	// X11 clients are screen position dependent
+	if (view->container) {
+		struct sway_layout_transform transform;
+		layout_transform_container_get(view->container, false, &transform);
+		layout_transform_point(&transform, &lx, &ly);
+	}
+	if (!config->xwayland_output_scale) {
+		if (view->container && view->container->pending.workspace) {
+			struct sway_output *output = view->container->pending.workspace->output;
+			if (output) {
+				struct wlr_output_layout_output *layout_o = wlr_output_layout_get(root->output_layout, output->wlr_output);
+				lx = layout_o->p_x + (lx - layout_o->x) * layout_o->output->scale;
+				ly = layout_o->p_y + (ly - layout_o->y) * layout_o->output->scale;
+			}
+		}
+	}
+	// X11 positions are 16 bit. Limit infinite canvas coordinates for X11 views
+	lx = fmax(INT16_MIN, fmin(INT16_MAX, lx));
+	ly = fmax(INT16_MIN, fmin(INT16_MAX, ly));
+	*x = round(lx);
+	*y = round(ly);
+}
+
 static uint32_t configure(struct sway_view *view, double lx, double ly, int width,
 		int height) {
 	if (view->destroying) {
@@ -371,17 +381,9 @@ static uint32_t configure(struct sway_view *view, double lx, double ly, int widt
 		return 0;
 	}
 
-	if (!config->xwayland_output_scale) {
-		if (view->container && view->container->pending.workspace) {
-			struct sway_output *output = view->container->pending.workspace->output;
-			if (output) {
-				struct wlr_output_layout_output *layout_o = wlr_output_layout_get(root->output_layout, output->wlr_output);
-				lx = round(layout_o->p_x + (lx - layout_o->x) * layout_o->output->scale);
-				ly = round(layout_o->p_y + (ly - layout_o->y) * layout_o->output->scale);
-			}
-		}
-	}
-	wlr_xwayland_surface_configure(xsurface, lx, ly, width, height);
+	int x, y;
+	view_get_xwayland_position(view, lx, ly, &x, &y);
+	wlr_xwayland_surface_configure(xsurface, x, y, width, height);
 
 	// xwayland doesn't give us a serial for the configure
 	return 0;
@@ -587,6 +589,7 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&xwayland_view->request_move.link);
 	wl_list_remove(&xwayland_view->request_resize.link);
 	wl_list_remove(&xwayland_view->request_activate.link);
+	wl_list_remove(&xwayland_view->request_close.link);
 	wl_list_remove(&xwayland_view->set_title.link);
 	wl_list_remove(&xwayland_view->set_class.link);
 	wl_list_remove(&xwayland_view->set_role.link);
@@ -707,13 +710,15 @@ static void handle_request_configure(struct wl_listener *listener, void *data) {
 		// Respect minimum and maximum sizes
 		view->natural_width = ev->width;
 		view->natural_height = ev->height;
-		container_floating_resize_and_center(view->container);
+		if (view->container->pending.fullscreen_mode == FULLSCREEN_NONE) {
+			container_floating_resize_in_place(view->container);
+		}
 	}
 
-	configure(view, view->container->pending.content_x,
+	view_configure(view, view->container->pending.content_x,
 			view->container->pending.content_y,
-			round(view->container->pending.content_width),
-			round(view->container->pending.content_height));
+			view->container->pending.content_width,
+			view->container->pending.content_height);
 	node_set_dirty(&view->container->node);
 }
 
@@ -824,6 +829,19 @@ static void handle_request_activate(struct wl_listener *listener, void *data) {
 	transaction_commit_dirty();
 }
 
+static void handle_request_close(struct wl_listener *listener, void *data) {
+	struct sway_xwayland_view *xwayland_view =
+		wl_container_of(listener, xwayland_view, request_close);
+	struct sway_view *view = &xwayland_view->view;
+	struct wlr_xwayland_surface *xsurface = view->wlr_xwayland_surface;
+
+	if (xsurface->surface == NULL || !xsurface->surface->mapped) {
+		return;
+	}
+
+	view_close(view);
+}
+
 static void handle_set_title(struct wl_listener *listener, void *data) {
 	struct sway_xwayland_view *xwayland_view =
 		wl_container_of(listener, xwayland_view, set_title);
@@ -834,7 +852,7 @@ static void handle_set_title(struct wl_listener *listener, void *data) {
 	}
 	view_update_title(view, false);
 	view_execute_criteria(view);
-	transaction_commit_dirty_delayed();
+	transaction_commit_dirty();
 }
 
 static void handle_set_class(struct wl_listener *listener, void *data) {
@@ -846,7 +864,7 @@ static void handle_set_class(struct wl_listener *listener, void *data) {
 		return;
 	}
 	view_execute_criteria(view);
-	transaction_commit_dirty_delayed();
+	transaction_commit_dirty();
 }
 
 static void handle_set_role(struct wl_listener *listener, void *data) {
@@ -858,7 +876,7 @@ static void handle_set_role(struct wl_listener *listener, void *data) {
 		return;
 	}
 	view_execute_criteria(view);
-	transaction_commit_dirty_delayed();
+	transaction_commit_dirty();
 }
 
 static void handle_set_startup_id(struct wl_listener *listener, void *data) {
@@ -895,7 +913,7 @@ static void handle_set_window_type(struct wl_listener *listener, void *data) {
 		return;
 	}
 	view_execute_criteria(view);
-	transaction_commit_dirty_delayed();
+	transaction_commit_dirty();
 }
 
 static void handle_set_hints(struct wl_listener *listener, void *data) {
@@ -906,7 +924,8 @@ static void handle_set_hints(struct wl_listener *listener, void *data) {
 	if (xsurface->surface == NULL || !xsurface->surface->mapped) {
 		return;
 	}
-	const bool hints_urgency = xcb_icccm_wm_hints_get_urgency(xsurface->hints);
+	const bool hints_urgency = xsurface->hints &&
+		xcb_icccm_wm_hints_get_urgency(xsurface->hints);
 	if (!hints_urgency && view->urgent_timer) {
 		// The view is in the timeout period. We'll ignore the request to
 		// unset urgency so that the view remains urgent until the timer clears
@@ -993,6 +1012,10 @@ struct sway_xwayland_view *create_xwayland_view(struct wlr_xwayland_surface *xsu
 	wl_signal_add(&xsurface->events.request_activate,
 		&xwayland_view->request_activate);
 	xwayland_view->request_activate.notify = handle_request_activate;
+
+	wl_signal_add(&xsurface->events.request_close,
+		&xwayland_view->request_close);
+	xwayland_view->request_close.notify = handle_request_close;
 
 	wl_signal_add(&xsurface->events.request_move,
 		&xwayland_view->request_move);

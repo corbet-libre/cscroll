@@ -15,6 +15,7 @@
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_session_lock_v1.h>
+#include <wlr/util/transform.h>
 #if WLR_HAS_XWAYLAND
 #include <wlr/xwayland.h>
 #endif
@@ -31,14 +32,14 @@
 #include "sway/input/seat.h"
 #include "sway/scene_descriptor.h"
 #include "sway/server.h"
-#include "sway/sway_text_node.h"
 #include "sway/tree/arrange.h"
 #include "sway/tree/container.h"
+#include "sway/tree/filter.h"
 #include "sway/tree/view.h"
 #include "sway/tree/workspace.h"
 #include "sway/config.h"
 #include "sway/xdg_decoration.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "sway/tree/focus_ring.h"
 
 static void handle_outputs_update(
@@ -121,6 +122,25 @@ err:
 	return false;
 }
 
+static void unmapped_views_add(struct sway_view *view) {
+	if (!root) {
+		return;
+	}
+	if (list_find(root->unmapped_views, view) < 0) {
+		list_add(root->unmapped_views, view);
+	}
+}
+
+static void unmapped_views_remove(struct sway_view *view) {
+	if (!root) {
+		return;
+	}
+	int index = list_find(root->unmapped_views, view);
+	if (index >= 0) {
+		list_del(root->unmapped_views, index);
+	}
+}
+
 void view_destroy(struct sway_view *view) {
 	if (!sway_assert(view->surface == NULL, "Tried to free mapped view")) {
 		return;
@@ -134,10 +154,7 @@ void view_destroy(struct sway_view *view) {
 				"(might have a pending transaction?)")) {
 		return;
 	}
-	int index = list_find(root->unmapped_views, view);
-	if (index >= 0) {
-		list_del(root->unmapped_views, index);
-	}
+	unmapped_views_remove(view);
 	wl_list_remove(&view->events.unmap.listener_list);
 	list_free(view->executed_criteria);
 
@@ -158,7 +175,7 @@ void view_begin_destroy(struct sway_view *view) {
 	view->destroying = true;
 	wl_list_remove(&view->outputs_update.link);
 
-	if (!view->container) {
+	if (view->ncontainers == 0) {
 		view_destroy(view);
 	}
 }
@@ -411,17 +428,11 @@ void view_autoconfigure(struct sway_view *view) {
 
 	if (output && (con->pending.fullscreen_mode == FULLSCREEN_WORKSPACE ||
 		con->pending.fullscreen_layout == FULLSCREEN_ENABLED)) {
-		if (ws && ws->split.split != WORKSPACE_SPLIT_NONE) {
-			con->pending.content_x = ws->split.output_area.x;
-			con->pending.content_y = ws->split.output_area.y;
-			con->pending.content_width = ws->split.output_area.width;
-			con->pending.content_height = ws->split.output_area.height;
-		} else {
-			con->pending.content_x = output->lx;
-			con->pending.content_y = output->ly;
-			con->pending.content_width = output->width;
-			con->pending.content_height = output->height;
-		}
+		struct wlr_box *box = ws ? workspace_get_output_area(ws) : NULL;
+		con->pending.content_x = box ? box->x : output->lx;
+		con->pending.content_y = box ? box->y : output->ly;
+		con->pending.content_width = box ? box->width : output->width;
+		con->pending.content_height = box ? box->height : output->height;
 		if (view_is_content_scaled(view)) {
 			float scale = view_get_content_scale(view);
 			con->pending.content_width /= scale;
@@ -830,7 +841,7 @@ static void handle_foreign_fullscreen_request(
 	if (event->fullscreen && event->output && event->output->data) {
 		struct sway_output *output = event->output->data;
 		struct sway_workspace *ws = output_get_active_workspace(output);
-		if (ws && !container_is_scratchpad_hidden(view->container)) {
+		if (ws && !container_is_scratchpad_hidden_or_child(view->container)) {
 			if (container_is_floating(view->container)) {
 				workspace_add_floating(ws, view->container);
 			} else {
@@ -912,16 +923,16 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
 	if (!sway_assert(view->surface == NULL, "cannot map mapped view")) {
 		return;
 	}
-	// A client can remap the same view before its close animation finishes.
-	// Stop fading it out and keep subsequent unmaps from adding duplicates
-	// which would outlive the view after view_destroy removes one entry.
-	int index = list_find(root->unmapped_views, view);
-	if (index >= 0) {
-		list_del(root->unmapped_views, index);
-	}
 	view->lua.mapped = true;
 	view->surface = wlr_surface;
 	view_populate_pid(view);
+	// X11 clients can remap an unmapped view, so make sure we remove it
+	unmapped_views_remove(view);
+	// and drop the frame we kept for its fade out animation
+	if (view->saved_surface_tree) {
+		view_remove_saved_buffer(view);
+	}
+	view_end_crossfade(view);
 	view->container = container_create(view);
 
 	if (view->ctx == NULL) {
@@ -1029,7 +1040,8 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
 	view->container->pending.decoration.shadow_color_g = config->decoration.shadow_color[1];
 	view->container->pending.decoration.shadow_color_b = config->decoration.shadow_color[2];
 	view->container->pending.decoration.shadow_color_a = config->decoration.shadow_color[3];
-	if (view->impl->wants_floating && view->impl->wants_floating(view)) {
+	if (layout_modifiers_get_floating(ws) ||
+			(view->impl->wants_floating && view->impl->wants_floating(view))) {
 		view->container->pending.border = config->floating_border;
 		view->container->pending.border_thickness = config->floating_border_thickness;
 		container_set_floating(view->container, true);
@@ -1066,6 +1078,8 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
 
 	// Lua callbacks
 	lua_execute_view_map_cbs(view);
+	lua_flush_events();
+	ws = container->pending.workspace;
 
 	if (!fullscreen && ws && ws->fullscreen) {
 		if (config->fullscreen_movefocus == FULLSCREEN_MOVEFOCUS_FOLLOW) {
@@ -1093,6 +1107,9 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
 		input_manager_set_focus(&view->container->node);
 	}
 
+	filter_apply();
+	view->container->current.filtered = view->container->pending.filtered;
+
 	if (view->ext_foreign_toplevel) {
 		update_ext_foreign_toplevel(view);
 	}
@@ -1106,13 +1123,15 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
 	}
 
 	focus_ring_add_view(root->focus_ring, view);
-	animation_set_type(ANIMATION_WINDOW_OPEN);
+	transaction_set_animation(ANIMATION_WINDOW_OPEN);
 }
 
 void view_unmap(struct sway_view *view) {
 	view->lua.mapped = false;
 	// Lua callbacks
 	lua_execute_view_unmap_cbs(view);
+	ipc_event_window(view->container, "close");
+	lua_flush_events();
 
 	wl_signal_emit_mutable(&view->events.unmap, view);
 
@@ -1138,11 +1157,14 @@ void view_unmap(struct sway_view *view) {
 
 	layout_trail_remove_view(view);
 	focus_ring_remove_view(root->focus_ring, view);
+	struct sway_workspace *ws = view->container->pending.workspace;
+	if (ws && layout_workspace_get_align_container(ws) == view->container) {
+		layout_workspace_set_align(ws, ALIGN_NONE);
+	}
 
 	struct sway_container *parent = view->container->pending.parent;
-	struct sway_workspace *ws = view->container->pending.workspace;
 	const bool fullscreen = view->container->fullscreen;
-	list_add(root->unmapped_views, view);
+	unmapped_views_add(view);
 	view->container->pending.alpha = 0.0f;
 	container_begin_destroy(view->container);
 	if (parent) {
@@ -1166,8 +1188,8 @@ void view_unmap(struct sway_view *view) {
 		if (node->type == N_WORKSPACE) {
 			output_layer_shell_enable(node->sway_workspace->output, LAYER_SHELL_ALL);
 		} else if (node->type == N_CONTAINER) {
-			struct sway_container *con = node->sway_container;
-			if (con->fullscreen || (fullscreen && config->fullscreen_movefocus == FULLSCREEN_MOVEFOCUS_FOLLOW)) {
+			struct sway_container *con = container_get_active_container(node->sway_container);
+			if (con && (con->fullscreen || (fullscreen && config->fullscreen_movefocus == FULLSCREEN_MOVEFOCUS_FOLLOW))) {
 				container_set_fullscreen(con, FULLSCREEN_WORKSPACE);
 				container_set_fullscreen_container(con, FULLSCREEN_ENABLED);
 				arrange_root();
@@ -1284,7 +1306,9 @@ void view_update_title(struct sway_view *view, bool force) {
 	}
 
 	free(view->container->title);
-	free(view->container->formatted_title);
+	view->container->title = NULL;
+	free(view->container->pending.formatted_title);
+	view->container->pending.formatted_title = NULL;
 
 	size_t len = parse_title_format(view->container, NULL);
 
@@ -1295,21 +1319,12 @@ void view_update_title(struct sway_view *view, bool force) {
 		}
 
 		parse_title_format(view->container, buffer);
-		view->container->formatted_title = buffer;
-	} else {
-		view->container->formatted_title = NULL;
+		view->container->pending.formatted_title = buffer;
 	}
 
 	view->container->title = title ? strdup(title) : NULL;
 
-	// Update title after the global font height is updated
-	if (view->container->title_bar.title_text && len) {
-		sway_text_node_set_text(view->container->title_bar.title_text,
-			view->container->formatted_title);
-		container_arrange_title_bar(view->container);
-	} else {
-		container_update_title_bar(view->container);
-	}
+	node_set_dirty(&view->container->node);
 
 	ipc_event_window(view->container, "title");
 
@@ -1371,12 +1386,17 @@ bool view_is_fully_visible(struct sway_view *view) {
 		return false;
 	}
 	struct wlr_box box_c, box_o;
-	container_get_box(view->container, &box_c);
+	layout_container_global_wlr_box(view->container, false, &box_c);
 	bool floating = container_is_floating(view->container);
 	if (floating) {
 		root_get_box(root, &box_o);
 	} else {
-		output_get_box(workspace->output, &box_o);
+		struct wlr_box *area = workspace_get_output_area(workspace);
+		if (area) {
+			box_o = *area;
+		} else {
+			output_get_box(workspace->output, &box_o);
+		}
 	}
 	if (!wlr_box_contains_box(&box_o, &box_c)) {
 		return false;
@@ -1387,7 +1407,7 @@ bool view_is_fully_visible(struct sway_view *view) {
 		struct sway_container *con = workspace->floating->items[i];
 		if (i > idx) {
 			struct wlr_box box;
-			container_get_box(con, &box);
+			layout_container_global_wlr_box(con, false, &box);
 			if (wlr_box_intersects(&box_c, &box)) {
 				return false;
 			}
@@ -1446,6 +1466,22 @@ void view_remove_saved_buffer(struct sway_view *view) {
 	wlr_scene_node_set_enabled(&view->content_tree->node, true);
 }
 
+static void view_get_animation_sizes(struct sway_view *view,
+	const struct sway_container_state *state, double *wt, double *ht);
+
+struct sway_saved_buffer {
+	struct wlr_fbox box; // in view's surface coordinates
+	struct wlr_fbox src_box;
+	double content_width, content_height; // view's surface coordinates
+	struct wl_listener destroy;
+};
+
+static void saved_buffer_handle_destroy(struct wl_listener *listener, void *data) {
+	struct sway_saved_buffer *saved = wl_container_of(listener, saved, destroy);
+	wl_list_remove(&saved->destroy.link);
+	free(saved);
+}
+
 static void view_save_buffer_iterator(struct wlr_scene_buffer *buffer,
 		int sx, int sy, void *data) {
 	struct sway_view *view = data;
@@ -1457,6 +1493,14 @@ static void view_save_buffer_iterator(struct wlr_scene_buffer *buffer,
 		return;
 	}
 
+	// Position of a view's node is in surface coordinates
+	const double scale = view_get_total_scale(view);
+	const struct wlr_fbox box = {
+		.x = sx / scale,
+		.y = sy / scale,
+		.width = buffer->dst_width / scale,
+		.height = buffer->dst_height / scale,
+	};
 	wlr_scene_buffer_set_dest_size(sbuf,
 		buffer->dst_width, buffer->dst_height);
 	wlr_scene_buffer_set_radius(sbuf, buffer->radius_top, buffer->radius_bottom);
@@ -1466,9 +1510,24 @@ static void view_save_buffer_iterator(struct wlr_scene_buffer *buffer,
 	wlr_scene_buffer_set_transfer_function(sbuf, buffer->transfer_function);
 	wlr_scene_buffer_set_primaries(sbuf, buffer->primaries);
 	wlr_scene_buffer_set_source_box(sbuf, &buffer->src_box);
-	wlr_scene_node_set_position(&sbuf->node, sx, sy);
+	wlr_scene_node_set_position(&sbuf->node, box.x, box.y);
 	wlr_scene_buffer_set_transform(sbuf, buffer->transform);
 	wlr_scene_buffer_set_buffer(sbuf, buffer->buffer);
+
+	struct sway_saved_buffer *saved = calloc(1, sizeof(struct sway_saved_buffer));
+	if (!saved) {
+		return;
+	}
+	saved->box = box;
+	saved->src_box = buffer->src_box;
+	const double content_scale = view_is_content_scaled(view) ?	view_get_content_scale(view) : 1.0;
+	view_get_animation_sizes(view, &view->container->current,
+		&saved->content_width, &saved->content_height);
+	saved->content_width /= content_scale;
+	saved->content_height /= content_scale;
+	saved->destroy.notify = saved_buffer_handle_destroy;
+	wl_signal_add(&sbuf->node.events.destroy, &saved->destroy);
+	sbuf->node.data = saved;
 }
 
 void view_save_buffer(struct sway_view *view) {
@@ -1482,10 +1541,13 @@ void view_save_buffer(struct sway_view *view) {
 		return;
 	}
 
-	// Make sure the output handler is placed above the saved surface so we don't send
-	// spurious events to the foreign toplevel handler. Also, make the saved surface tree
-	// is disabled until it is ready to replace the real surface.
-	wlr_scene_node_place_below(&view->saved_surface_tree->node, &view->output_handler->node);
+	// Place the saved surface right above the real one, which it replaces.
+	// That is below the content that is fading out in a crossfade, if there
+	// is any, and below the output handler, which is always above the real
+	// surface, so we don't send spurious events to the foreign toplevel
+	// handler. Also, the saved surface tree is disabled until it is ready to
+	// replace the real surface.
+	wlr_scene_node_place_above(&view->saved_surface_tree->node, &view->content_tree->node);
 	wlr_scene_node_set_enabled(&view->saved_surface_tree->node, false);
 
 	wlr_scene_node_for_each_buffer(&view->content_tree->node,
@@ -1493,6 +1555,57 @@ void view_save_buffer(struct sway_view *view) {
 
 	wlr_scene_node_set_enabled(&view->content_tree->node, false);
 	wlr_scene_node_set_enabled(&view->saved_surface_tree->node, true);
+}
+
+void view_end_crossfade(struct sway_view *view) {
+	if (view->crossfade_tree) {
+		wlr_scene_node_destroy(&view->crossfade_tree->node);
+		view->crossfade_tree = NULL;
+	}
+}
+
+// The crossfade of the container ended, or it started another one
+static void crossfade_done(void *data) {
+	struct sway_container *con = data;
+	struct sway_view *view = con->view;
+	if (view->container == con && !con->animation.crossfade.animating) {
+		view_end_crossfade(view);
+	}
+	node_unref(&con->node);
+}
+
+void view_begin_crossfade(struct sway_view *view,
+		struct sway_animation_spec *spec) {
+	struct sway_container *con = view->container;
+	sway_log(SWAY_DEBUG, "Container %p: crossfade to its new content", con);
+	view_end_crossfade(view);
+
+	view->crossfade_tree = view->saved_surface_tree;
+	view->saved_surface_tree = NULL;
+	wlr_scene_node_set_enabled(&view->content_tree->node, true);
+
+	// The input goes to the surface that is below
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &view->crossfade_tree->children, link) {
+		wlr_scene_buffer_from_node(node)->point_accepts_input =	handle_point_accepts_input;
+	}
+
+	// Its opacity goes from 1 to 0. The container cannot be destroyed before the
+	// animation is over.
+	node_ref(&con->node);
+	struct sway_workspace *ws = con->current.workspace;
+	struct sway_animation_group *group = animation_group_create(
+		server.animation_manager, crossfade_done, con);
+	const struct sway_animation_options options = {
+		.spec = spec,
+		.group = group,
+		.clock = ws ? output_animation_clock(ws->output) : NULL,
+	};
+	// Set origin (1.0) and target (0.0)
+	animated_variable_set(&con->animation.crossfade, 1.0, NULL);
+	animated_variable_set(&con->animation.crossfade, 0.0, &options);
+	animation_group_commit(group);
+	animation_group_unref(group);
 }
 
 bool view_is_transient_for(struct sway_view *child,
@@ -1561,15 +1674,73 @@ void view_increment_content_scale(struct sway_view *view, double increment) {
 	view_set_content_scale(view, scale);
 }
 
-float view_get_content_scale(struct sway_view *view) {
 #if WLR_HAS_XWAYLAND
-	if (!config->xwayland_output_scale && view->type == SWAY_VIEW_XWAYLAND && view->container) {
+static struct wlr_xwayland_surface *xwayland_surface_from_wlr_surface(struct wlr_surface *surface) {
+	while (surface) {
+		struct wlr_xwayland_surface *xsurface =
+			wlr_xwayland_surface_try_from_wlr_surface(surface);
+		if (xsurface) {
+			return xsurface;
+		}
+		struct wlr_subsurface *subsurface = wlr_subsurface_try_from_wlr_surface(surface);
+		if (!subsurface) {
+			return NULL;
+		}
+		surface = subsurface->parent;
+	}
+	return NULL;
+}
+
+static float xwayland_surface_output_scale(struct wlr_xwayland_surface *xsurface) {
+	if (!xsurface || !root || !root->output_layout) {
+		return 1.0f;
+	}
+	struct wlr_output *output = wlr_output_layout_output_at_physical(
+			root->output_layout, xsurface->x, xsurface->y);
+	return output ? output->scale : 1.0f;
+}
+
+static float view_get_output_scale(struct sway_view *view) {
+	if (view->container) {
 		struct sway_workspace *workspace = view->container->pending.workspace;
 		if (workspace && workspace->output) {
-			float oscale = workspace->output->wlr_output->scale;
+			return workspace->output->wlr_output->scale;
+		}
+	}
+	if (!config->xwayland_output_scale && view->type == SWAY_VIEW_XWAYLAND) {
+		return xwayland_surface_output_scale(view->wlr_xwayland_surface);
+	}
+	return 1.0f;
+}
+#endif
+
+float view_get_surface_content_scale(struct wlr_surface *surface) {
+	struct sway_view *view = surface ? view_from_wlr_surface(surface) : NULL;
+	if (view) {
+		float scale = view_get_content_scale(view);
+		return scale > 0.0f ? scale : 1.0f;
+	}
+#if WLR_HAS_XWAYLAND
+	if (surface && !config->xwayland_output_scale) {
+		struct wlr_xwayland_surface *xsurface = xwayland_surface_from_wlr_surface(surface);
+		if (xsurface) {
+			float oscale = xwayland_surface_output_scale(xsurface);
 			if (oscale != 1.0f) {
-				return view->content_scale > 0.0f ? view->content_scale / oscale : 1.0f / oscale;
+				return 1.0f / oscale;
 			}
+		}
+	}
+#endif
+	return 1.0f;
+}
+
+float view_get_content_scale(struct sway_view *view) {
+#if WLR_HAS_XWAYLAND
+	if (!config->xwayland_output_scale && view->type == SWAY_VIEW_XWAYLAND) {
+		float oscale = view_get_output_scale(view);
+		if (oscale != 1.0f) {
+			float content_scale = view->content_scale > 0.0f ? view->content_scale : 1.0f;
+			return content_scale / oscale;
 		}
 	}
 #endif
@@ -1585,47 +1756,39 @@ void view_reset_content_scale(struct sway_view *view) {
 }
 
 bool view_is_content_scaled(struct sway_view *view) {
-#if WLR_HAS_XWAYLAND
-	if (!config->xwayland_output_scale && view->type == SWAY_VIEW_XWAYLAND && view->container) {
-		struct sway_workspace *workspace = view->container->pending.workspace;
-		if (workspace && workspace->output) {
-			float oscale = workspace->output->wlr_output->scale;
-			if (oscale != 1.0f) {
-				return true;
-			}
-		}
-	}
-#endif
-	return view->content_scale > 0.0f;
+	return view_get_content_scale(view) > 0.0f;
 }
 
-static void container_get_borders(struct sway_container *container, int *border_horiz, int *border_vert) {
-	if (container->pending.border == B_NONE ||
-		container->pending.fullscreen_mode != FULLSCREEN_NONE||
-		container->pending.fullscreen_layout == FULLSCREEN_ENABLED) {
+static void container_get_borders(const struct sway_container_state *state,
+		int *border_horiz, int *border_vert) {
+	if (state->border == B_NONE ||
+		state->fullscreen_mode != FULLSCREEN_NONE||
+		state->fullscreen_layout == FULLSCREEN_ENABLED) {
 		*border_horiz = *border_vert = 0;
 		return;
 	}
-	const int thickness = container->pending.border_thickness;
-	*border_horiz = container->pending.border_left * thickness
-		+ container->pending.border_right * thickness;
-	*border_vert = container->pending.border_bottom * thickness;
-	if (container->pending.border == B_NORMAL) {
+	const int thickness = state->border_thickness;
+	*border_horiz = state->border_left * thickness
+		+ state->border_right * thickness;
+	*border_vert = state->border_bottom * thickness;
+	if (state->border == B_NORMAL) {
 		*border_vert += container_titlebar_height();
 	}
-	*border_vert += container->pending.border_top * thickness;
+	*border_vert += state->border_top * thickness;
 }
 
-static void view_get_animation_sizes(struct sway_view *view, double *wt, double *ht) {
+// The view's content size while animated, with the borders in `state`
+static void view_get_animation_sizes(struct sway_view *view,
+		const struct sway_container_state *state, double *wt, double *ht) {
 	struct sway_container *con = view->container;
 	int border_horiz, border_vert;
-	container_get_borders(con, &border_horiz, &border_vert);
-	if (animation_enabled()) {
-		*wt = fmax(con->animation.wt - border_horiz, 0.0);
-		*ht = fmax(con->animation.ht - border_vert, 0.0);
+	container_get_borders(state, &border_horiz, &border_vert);
+	if (con->animation.w.animating || con->animation.h.animating) {
+		*wt = fmax(con->animation.w.value - border_horiz, 0.0);
+		*ht = fmax(con->animation.h.value - border_vert, 0.0);
 	} else {
-		*wt = fmax(con->animation.w1 - border_horiz, 0.0);
-		*ht = fmax(con->animation.h1 - border_vert, 0.0);
+		*wt = fmax(con->animation.w.target - border_horiz, 0.0);
+		*ht = fmax(con->animation.h.target - border_vert, 0.0);
 	}
 }
 
@@ -1635,11 +1798,11 @@ void view_get_animation_scales(struct sway_view *view,
 		animation_get_config()->style == ANIM_STYLE_SCALE) {
 		struct sway_container *con = view->container;
 		int border_horiz, border_vert;
-		container_get_borders(con, &border_horiz, &border_vert);
-		double w1 = con->animation.w1 - border_horiz;
-		double h1 = con->animation.h1 - border_vert;
-		double wt = con->animation.wt - border_horiz;
-		double ht = con->animation.ht - border_vert;
+		container_get_borders(&con->pending, &border_horiz, &border_vert);
+		double w1 = con->animation.w.target - border_horiz;
+		double h1 = con->animation.h.target - border_vert;
+		double wt = con->animation.w.value - border_horiz;
+		double ht = con->animation.h.value - border_vert;
 		if (w1 > 0.0 && h1 > 0.0) {
 			*wscale = wt > 0.0 ? wt / w1 : 0.0;
 			*hscale = ht > 0.0 ? ht / h1 : 0.0;
@@ -1661,7 +1824,7 @@ static void clip_view(struct sway_view *view) {
 
 	if (animation_enabled() && animation_get_config()->style == ANIM_STYLE_CLIP) {
 		double wt, ht;
-		view_get_animation_sizes(view, &wt, &ht);
+		view_get_animation_sizes(view, &view->container->pending, &wt, &ht);
 		double content_scale = view_is_content_scaled(view) ?
 			view_get_content_scale(view) : 1.0;
 		// clip == {0) means no clipping, so use at least 1
@@ -1696,6 +1859,89 @@ static void view_reconfigure_iterator(struct wlr_scene_buffer *buffer,
 	wlr_scene_surface_reconfigure(scene_surface);
 }
 
+// The old content of the view is still on top of the new one, fading out. It
+// also follows the animation of the container's size, either scaled to its
+// new size, or clipped by it.
+static void view_reconfigure_crossfade(struct sway_view *view) {
+	struct sway_container *con = view->container;
+	if (!view->crossfade_tree || !con) {
+		return;
+	}
+	// The old content fades out over the new one, which is opaque. When the
+	// container is translucent, the new content needs to fade in at the same
+	// time, so the opacity of both together is always the one of the container.
+	const struct sway_animated_variable *a = &con->animation.a;
+	const double alpha = a->origin != a->target ? a->value : con->pending.alpha;
+	const double fade = con->animation.crossfade.value;
+	if (alpha < 1.0) {
+		output_configure_scene(NULL, &view->scene_tree->node,
+			alpha * (1.0 - fade) / (1.0 - alpha * fade));
+	}
+	output_configure_scene(NULL, &view->crossfade_tree->node, alpha * fade);
+
+	if (con->node.destroying) {
+		// A view that is closing does not change size anymore
+		return;
+	}
+	const double scale = view_get_total_scale(view);
+	const double content_scale = view_is_content_scaled(view) ?
+		view_get_content_scale(view) : 1.0;
+	// The size of the content in this frame, in surface coordinates
+	double width, height;
+	view_get_animation_sizes(view, &con->pending, &width, &height);
+	width /= content_scale;
+	height /= content_scale;
+	const bool scaled = animation_get_config()->style == ANIM_STYLE_SCALE;
+
+	struct wlr_scene_node *node;
+	wl_list_for_each(node, &view->crossfade_tree->children, link) {
+		const struct sway_saved_buffer *saved = node->data;
+		struct wlr_scene_buffer *buffer = wlr_scene_buffer_from_node(node);
+		if (!saved || !buffer->buffer) {
+			continue;
+		}
+		struct wlr_fbox box = saved->box;
+		if (scaled) {
+			const double wscale = saved->content_width > 0.0 ?
+				width / saved->content_width : 1.0;
+			const double hscale = saved->content_height > 0.0 ?
+				height / saved->content_height : 1.0;
+			box.x *= wscale;
+			box.y *= hscale;
+			box.width *= wscale;
+			box.height *= hscale;
+		}
+		// Only the part inside the view's content is displayed
+		const struct wlr_fbox full = box;
+		box.width = fmin(box.width, width - box.x);
+		box.height = fmin(box.height, height - box.y);
+		const bool visible = box.width * scale >= 1.0 && box.height * scale >= 1.0;
+		wlr_scene_node_set_enabled(node, visible);
+		if (!visible) {
+			continue;
+		}
+		struct wlr_fbox src_box = saved->src_box;
+		if (box.width < full.width || box.height < full.height) {
+			// The source box is in buffer coordinates, and the part to keep
+			// (top left), is in those of the surface
+			int buffer_width = buffer->buffer->width;
+			int buffer_height = buffer->buffer->height;
+			wlr_fbox_transform(&src_box, &src_box, buffer->transform,
+				buffer_width, buffer_height);
+			wlr_output_transform_coords(buffer->transform,
+				&buffer_width, &buffer_height);
+			src_box.width *= box.width / full.width;
+			src_box.height *= box.height / full.height;
+			wlr_fbox_transform(&src_box, &src_box,
+				wlr_output_transform_invert(buffer->transform),
+				buffer_width, buffer_height);
+		}
+		wlr_scene_buffer_set_source_box(buffer, &src_box);
+		wlr_scene_node_set_position(node, box.x, box.y);
+		wlr_scene_buffer_set_dest_size(buffer, box.width * scale, box.height * scale);
+	}
+}
+
 void view_reconfigure(struct sway_view *view) {
 	if (!view) {
 		return;
@@ -1704,10 +1950,10 @@ void view_reconfigure(struct sway_view *view) {
 		view_reconfigure_iterator, NULL);
 
 	clip_view(view);
+	view_reconfigure_crossfade(view);
 }
 
 double view_get_total_scale(struct sway_view *view) {
-	double scale;
 	if (!view) {
 		return -1.0;
 	}
@@ -1715,22 +1961,10 @@ double view_get_total_scale(struct sway_view *view) {
 	if (!container) {
 		return -1.0;
 	}
-	if (container_is_fullscreen_or_child(container)) {
-		scale = -1.0;
-	} else {
-		struct sway_workspace *ws = container->pending.workspace;
-		if (ws && ws->output) {
-			if (animation_animating_output(ws->output->wlr_output)) {
-				scale = ws->animation.st;
-			} else {
-				scale = layout_scale_get(ws);
-			}
-		} else {
-			scale = -1.0;
-		}
-	}
+	// What is on screen, like the container position
+	double scale = layout_transform_container_scale(container, true);
 	if (view_is_content_scaled(view)) {
-		scale = (scale > 0.0f ? scale : 1.0) * view_get_content_scale(view);
+		scale *= view_get_content_scale(view);
 	}
 	return scale;
 }

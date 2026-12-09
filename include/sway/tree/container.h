@@ -5,6 +5,7 @@
 #include <wlr/types/wlr_compositor.h>
 #include "list.h"
 #include <wlr/types/wlr_scene.h>
+#include "sway/desktop/animation.h"
 #include "sway/tree/node.h"
 
 struct sway_view;
@@ -100,6 +101,11 @@ struct sway_container_state {
 	double content_width, content_height;
 
 	float alpha;
+
+	// The container is hidden by the active filter. Set by filter_apply()
+	bool filtered;
+
+	char *formatted_title; // The title displayed in the title bar
 };
 
 struct sway_container {
@@ -139,7 +145,6 @@ struct sway_container {
 	struct sway_container_state pending;
 
 	char *title;           // The view's title (unformatted)
-	char *formatted_title; // The title displayed in the title bar
 	double title_width;
 
 	char *title_format;
@@ -173,12 +178,9 @@ struct sway_container {
 		double x, y, width, height;	// for floating containers
 	} toggle_size;
 
-	// Animation variables
 	struct {
-		double x0, y0, w0, h0;
-		double xt, yt, wt, ht;
-		double w1, h1;
-		float a0, at, a1;
+		struct sway_animated_variable x, y, w, h, a;
+		struct sway_animated_variable crossfade;  // opacity of the old buffer
 	} animation;
 
 	bool selected;	// for selection/cut/move
@@ -188,10 +190,19 @@ struct sway_container {
 	// Hidden scratchpad containers have a NULL parent.
 	bool scratchpad;
 
+	// The container is closing and kept alive by its last animation
+	bool exiting;
+	// The scene tree of the container is in the parent's scene tree, so it
+	// would be freed when the parent is destroyed.
+	struct sway_container *exiting_parent;
+
 	// Stores last output size and position for adjusting coordinates of
 	// scratchpad windows.
 	// Unused for non-scratchpad windows.
 	struct wlr_box transform;
+
+	// A seat operation is dragging this floating container
+	bool dragging;
 
 	list_t *marks; // char *
 
@@ -206,16 +217,11 @@ struct sway_container {
 	// For XWayland containers, because they need to be reconfigured when
 	// changing positions, and some containes will change position without
 	// being in the transaction (change of focus, move container, etc.)
+	// It is the content geometry used in the last configure event.
 	struct {
 		double x, y;
 		double width, height;
 	} old_content;
-
-	// Data saved for transaction_workspace_arrange()
-	struct {
-		double x, y;
-		double width, height;
-	} arrange_data;
 
 	struct {
 		struct wl_signal destroy;
@@ -253,6 +259,8 @@ void container_reap_empty(struct sway_container *con);
 
 void container_update_title_bar(struct sway_container *container);
 
+void container_update_title_text(struct sway_container *container);
+
 void container_update_marks(struct sway_container *container);
 
 size_t parse_title_format(struct sway_container *container, char *buffer);
@@ -271,9 +279,11 @@ void floating_calculate_constraints(int *min_width, int *max_width,
 		int *min_height, int *max_height);
 
 void floating_fix_coordinates(struct sway_container *con,
-		struct wlr_box *old, struct wlr_box *new);
+		const struct wlr_fbox *old, const struct wlr_fbox *new);
 
 void container_floating_resize_and_center(struct sway_container *con);
+
+void container_floating_resize_in_place(struct sway_container *con);
 
 void container_floating_set_default_size(struct sway_container *con);
 
@@ -309,16 +319,33 @@ void container_floating_translate(struct sway_container *con,
 struct sway_output *container_floating_find_output(struct sway_container *con);
 
 /**
- * Move a floating container to a new layout-local position., optionally
+ * Move a floating container to a new layout-local position, optionally
  * applying the snapping options.
  */
 void container_floating_move_to(struct sway_container *con,
 		double lx, double ly, bool snap);
 
 /**
- * Move a floating container to the center of the workspace.
+ * Move the floating container to the workspace where its center lies, keeping
+ * its position on screen.
+ */
+void container_floating_update_workspace(struct sway_container *con);
+
+/**
+ * Move a floating container to the center of the workspace's viewport.
  */
 void container_floating_move_to_center(struct sway_container *con);
+
+/**
+ * Undo the pan for a container that needs to stay in place (sticky, etc.)
+ */
+void container_floating_keep_place(struct sway_container *con,
+		double pan_x, double pan_y);
+
+/**
+ * Update the dragging flag of the container. Used by seat operations.
+ */
+void container_floating_set_dragging(struct sway_container *con, bool dragging);
 
 bool container_has_urgent_child(struct sway_container *container);
 
@@ -454,6 +481,11 @@ void container_detach_update_parent_fullscreen_layout(struct sway_container *par
 struct sway_container *container_get_focused_inactive_child(struct sway_container *container);
 struct sway_view *container_get_active_view(struct sway_container *container);
 
+/**
+ * Returns the container of the active view of `con`, or NULL if it has none
+ */
+struct sway_container *container_get_active_container(struct sway_container *con);
+
 struct sway_container *container_get_by_id(size_t id);
 
 /*
@@ -463,5 +495,15 @@ struct sway_container *container_get_by_id(size_t id);
  * and the whole output layout for floating containers.
  */
 bool container_in_viewport(struct sway_container *container);
+
+/*
+ * If the container is fully in the viewport along axes, return true
+ */
+bool container_axes_in_viewport(struct sway_container *container, uint32_t axes);
+
+/**
+ * Returns the container's current geometry, correct even during an animation.
+ */
+void container_current_geometry(struct sway_container *con, struct wlr_fbox *geometry);
 
 #endif

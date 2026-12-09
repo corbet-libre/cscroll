@@ -5,7 +5,7 @@
 #include "sway/tree/container.h"
 #include "sway/tree/view.h"
 #include "util.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 
 struct cmd_results *cmd_fullscreen_on_request(int argc, char **argv) {
 	struct cmd_results *error;
@@ -68,6 +68,10 @@ struct cmd_results *cmd_fullscreen(int argc, char **argv) {
 		while (container->pending.parent) {
 			container = container->pending.parent;
 		}
+	}
+	container = container_get_active_container(container);
+	if (!container) {
+		return cmd_results_new(CMD_SUCCESS, NULL);
 	}
 
 	bool global = false;

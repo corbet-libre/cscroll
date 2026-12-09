@@ -13,7 +13,8 @@
 #include "sway/tree/layout.h"
 #include "sway/log.h"
 #include "util.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
+#include "sway/desktop/transaction.h"
 
 static uint32_t parse_resize_axis(const char *axis) {
 	if (strcasecmp(axis, "width") == 0 || strcasecmp(axis, "horizontal") == 0) {
@@ -42,7 +43,7 @@ static uint32_t parse_resize_axis(const char *axis) {
  */
 static struct cmd_results *resize_adjust_floating(uint32_t axis,
 		struct movement_amount *amount) {
-	struct sway_container *con = config->handler_context.container;
+	struct sway_container *con = container_get_active_container(config->handler_context.container);
 	int grow_width = 0, grow_height = 0;
 
 	if (axis & AXIS_HORIZONTAL) {
@@ -114,7 +115,7 @@ static struct cmd_results *resize_adjust_floating(uint32_t axis,
  */
 static struct cmd_results *resize_adjust_tiled(uint32_t axis,
 		struct movement_amount *amount) {
-	struct sway_container *current = config->handler_context.container;
+	struct sway_container *current = container_get_active_container(config->handler_context.container);
 	double min_width, max_width, min_height, max_height;
 	view_get_constraints(current->view, &min_width, &max_width, &min_height, &max_height);
 	min_width += 2.0 * current->pending.border_thickness;
@@ -266,7 +267,7 @@ static struct cmd_results *resize_adjust_tiled(uint32_t axis,
 
 	// Use the dummy anim_disabled curve to prevent a user keeping the bound key
 	// pressed from spamming the animation system tens of times per second.
-	animation_set_type(ANIMATION_DISABLED);
+	transaction_set_animation(ANIMATION_DISABLED);
 
 	if (current->pending.parent) {
 		arrange_container(current->pending.parent);
@@ -301,9 +302,9 @@ static struct cmd_results *resize_set_tiled(struct sway_container *container,
 		}
 		if (width->unit == MOVEMENT_UNIT_PPT ||
 				width->unit == MOVEMENT_UNIT_DEFAULT) {
-			if (width->amount <= 1.0 && width->amount >= 0.05) {
+			if (width->amount <= 100 && width->amount >= 5) {
 				fail = false;
-				con->width_fraction = width->amount;
+				con->width_fraction = width->amount / 100.0;
 				con->pending.width = workspace->width * con->width_fraction - gaps;
 				// If it has children, propagate its width, overwriting whatever they had
 				if (con->pending.children) {
@@ -337,9 +338,9 @@ static struct cmd_results *resize_set_tiled(struct sway_container *container,
 		}
 		if (height->unit == MOVEMENT_UNIT_PPT ||
 				height->unit == MOVEMENT_UNIT_DEFAULT) {
-			if (height->amount <= 1.0 && height->amount >= 0.05) {
+			if (height->amount <= 100 && height->amount >= 5) {
 				fail = false;
-				con->height_fraction = height->amount;
+				con->height_fraction = height->amount / 100.0;
 				con->pending.height = con->pending.workspace->height * con->height_fraction - gaps;
 				// If it has children, propagate its height, overwriting whatever they had
 				if (con->pending.children) {
@@ -370,7 +371,7 @@ static struct cmd_results *resize_set_tiled(struct sway_container *container,
 		return cmd_results_new(CMD_INVALID, "Invalid size");
 	}
 
-	animation_set_type(ANIMATION_WINDOW_SIZE);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
 
 	if (container->pending.parent) {
 		arrange_container(container->pending.parent);
@@ -495,12 +496,16 @@ static struct cmd_results *cmd_resize_set(int argc, char **argv) {
 		}
 	}
 
+	if (width.amount < 0 || height.amount < 0) {
+		return cmd_results_new(CMD_FAILURE, "Dimensions cannot be negative");
+	}
+
 	// If 0, don't resize that dimension
 	struct sway_container *con = config->handler_context.container;
-	if (width.amount <= 0) {
+	if (width.amount == 0) {
 		width.amount = con->pending.width;
 	}
-	if (height.amount <= 0) {
+	if (height.amount == 0) {
 		height.amount = con->pending.height;
 	}
 
@@ -567,7 +572,11 @@ static struct cmd_results *cmd_resize_adjust(int argc, char **argv,
 	first_amount.amount *= multiplier;
 	second_amount.amount *= multiplier;
 
-	struct sway_container *con = config->handler_context.container;
+	struct sway_container *con = container_get_active_container(config->handler_context.container);
+	if (!con) {
+		return cmd_results_new(CMD_INVALID,
+				"Can't find a container to resize");
+	}
 	if (container_is_floating(con)) {
 		// Floating containers can only resize in px. Choose an amount which
 		// uses px, with fallback to an amount that specified no unit.

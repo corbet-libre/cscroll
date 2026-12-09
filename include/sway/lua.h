@@ -33,7 +33,7 @@ struct sway_lua {
 	list_t *cbs_jump_end;
 	int command_data;
 	list_t *cbs_command_end;
-	struct sway_container *context_container;
+	size_t context_container;
 };
 
 int luaopen_scroll(lua_State *L);
@@ -54,6 +54,9 @@ struct sway_view;
 struct sway_container;
 struct sway_workspace;
 
+// Lua callbacks are queued to avoid re-entrancy problems, like destroying nodes
+// a caller may need later on. Callbacks are run either from the event loop or
+// using lua_flush_events()
 void lua_execute_view_map_cbs(struct sway_view *view);
 void lua_execute_view_unmap_cbs(struct sway_view *view);
 void lua_execute_view_urgent_cbs(struct sway_view *view);
@@ -65,5 +68,12 @@ void lua_execute_ipc_view_cbs(struct sway_view *view, const char *change);
 void lua_execute_ipc_workspace_cbs(struct sway_workspace *old_ws,
 	struct sway_workspace *new_ws, const char *change);
 void lua_execute_jump_end_cbs(struct sway_container *container);
+
+// Run the callbacks already on the queue. Call it when it is safe to do so.
+void lua_flush_events(void);
+
+// Before running commands: delivers the events that happened earlier, unless
+// it is one of their callbacks that runs the commands (it goes first).
+void lua_flush_earlier_events(void);
 
 #endif

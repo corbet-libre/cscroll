@@ -8,19 +8,10 @@
 #include "sway/tree/layout.h"
 #include "sway/tree/container.h"
 #include "sway/tree/node.h"
-
-enum sway_workspace_split {
-	WORKSPACE_SPLIT_NONE,
-	WORKSPACE_SPLIT_HORIZONTAL,
-	WORKSPACE_SPLIT_VERTICAL,
-
-	WORKSPACE_SPLIT_LEFT,
-	WORKSPACE_SPLIT_RIGHT,
-	WORKSPACE_SPLIT_TOP,
-	WORKSPACE_SPLIT_BOTTOM,
-};
+#include "sway/tree/virtual_output.h"
 
 struct sway_view;
+struct sway_virtual_output;
 
 struct sway_workspace_state {
 	struct sway_container *fullscreen;
@@ -32,6 +23,13 @@ struct sway_workspace_state {
 
 	struct sway_container *focused_inactive_child;
 	bool focused;
+};
+
+// Axis chosen to pan the scrolling gesture
+enum sway_scroll_axis {
+	SCROLL_AXIS_NONE, // not chosen yet
+	SCROLL_AXIS_HORIZONTAL,
+	SCROLL_AXIS_VERTICAL,
 };
 
 struct sway_workspace {
@@ -57,6 +55,7 @@ struct sway_workspace {
 	struct side_gaps gaps_outer;
 
 	struct sway_output *output; // NULL if no outputs are connected
+	struct sway_virtual_output *virtual_output; // NULL if not attached
 	list_t *floating;           // struct sway_container
 	list_t *tiling;             // struct sway_container
 	list_t *output_priority;
@@ -73,23 +72,21 @@ struct sway_workspace {
 	} jump;
 
 	struct {
-		bool scrolling;
-		double dx, dy;
-		struct sway_container *pin;
-		enum sway_layout_pin pin_position;
-	} gesture;
-
-	struct sway_workspace_split_data {
-		enum sway_workspace_split split;
-		double fraction;
-		int gap;
-		struct sway_workspace *sibling;
-		struct wlr_box output_area;
-		struct wlr_box usable_area;
-	} split;
+		double x, y; // in layout coordinates
+		double dx, dy; // displacement of the scrolling gesture
+		double start_x, start_y; // pan when the scrolling gesture began
+		double raw_x, raw_y; // movement before choosing an axis in scrolling gestures
+		enum sway_scroll_axis axis; // axis chosen to pan a scrolling gesture
+		int edge_panning; // seats panning with the pointer in the outer gaps
+		// Disable focusing until clicking when a scrolling gesture pans the
+		// unlocked viewport
+		bool hold_focus;
+	} pan;
 
 	struct {
-		double s0, st, s1;
+		struct sway_animated_variable s; // scale for overview/zoom
+		struct sway_animated_variable off; // offset during a workspace switch
+		struct sway_animated_variable pan_x, pan_y; // pan on screen
 	} animation;
 
 	struct sway_workspace_state current;
@@ -98,10 +95,16 @@ struct sway_workspace {
 
 struct workspace_config *workspace_find_config(const char *ws_name);
 
+struct sway_output *workspace_get_assigned_output(const char *ws_name,
+		struct sway_virtual_output **vo);
+
 struct sway_output *workspace_get_initial_output(const char *name);
 
 struct sway_workspace *workspace_create(struct sway_output *output,
 		const char *name);
+
+struct sway_workspace *workspace_create_in_virtual_output(
+		struct sway_virtual_output *vo, const char *name);
 
 void workspace_destroy(struct sway_workspace *workspace);
 
@@ -110,6 +113,8 @@ void workspace_begin_destroy(struct sway_workspace *workspace);
 void workspace_consider_destroy(struct sway_workspace *ws);
 
 char *workspace_next_name(const char *output_name);
+
+char *workspace_next_name_in_virtual_output(struct sway_virtual_output *vo);
 
 struct sway_workspace *workspace_auto_back_and_forth(
 		struct sway_workspace *workspace);
@@ -134,6 +139,41 @@ struct sway_workspace *workspace_prev(struct sway_workspace *current);
 
 bool workspace_is_visible(struct sway_workspace *ws);
 
+// Like workspace_is_visible(), but ignoring workspace switch animations.
+// Used to report workspace visible state to clients (IPC, ext-workspace).
+bool workspace_is_visible_settled(struct sway_workspace *ws);
+
+/**
+ * Is this workspace taking part in a switch animation right now?
+ */
+bool workspace_is_panning(struct sway_workspace *ws);
+
+/**
+ * Start the animation of a workspace switch. Called at transaction time, so any
+ * number of switches in the same transaction are condensed into one animation.
+ * `spec` is the animation to use, NULL for none, and `group` the animation
+ * group of the transaction.
+ */
+void workspace_switch_animate(struct sway_output *output,
+		struct sway_workspace *from, struct sway_workspace *to,
+		struct sway_animation_spec *spec, struct sway_animation_group *group);
+
+/**
+ * Returns the animated offset for the workspace during a workspace switch
+ */
+double workspace_switch_offset(struct sway_workspace *ws);
+
+/**
+ * Take a workspace out of the scene graph.
+ */
+void workspace_hide(struct sway_workspace *ws);
+
+/**
+ * True if the container is inside the viewport of its workspace.
+ */
+bool workspace_container_visible(struct sway_workspace *workspace,
+		struct sway_container *container);
+
 bool workspace_is_empty(struct sway_workspace *ws);
 
 bool workspace_is_fullscreen(struct sway_workspace *ws);
@@ -144,8 +184,10 @@ void workspace_output_raise_priority(struct sway_workspace *workspace,
 void workspace_output_add_priority(struct sway_workspace *workspace,
 		struct sway_output *output);
 
+void workspace_virtual_output_raise_priority(struct sway_workspace *ws);
+
 struct sway_output *workspace_output_get_highest_available(
-		struct sway_workspace *ws);
+		struct sway_workspace *ws, struct sway_virtual_output **vo);
 
 void workspace_detect_urgent(struct sway_workspace *workspace);
 
@@ -186,16 +228,6 @@ size_t workspace_num_tiling_views(struct sway_workspace *ws);
 size_t workspace_num_sticky_containers(struct sway_workspace *ws);
 
 /**
- * Splits a workspace into two, creating a new one
- */
-void workspace_split(struct sway_workspace *workspace, enum sway_workspace_split split,
-	double fraction, int gap);
-
-void workspace_split_reset(struct sway_workspace *workspace);
-
-struct wlr_box *workspace_get_output_usable_area(struct sway_workspace *workspace);
-
-/**
  * Swaps two workspaces. If name_only is true, only their names are swapped.
  */
 void workspace_swap(struct sway_workspace *first, struct sway_workspace *second,
@@ -207,5 +239,23 @@ void workspace_move_to_output(struct sway_workspace *workspace,
 bool sway_ext_workspace_init(void);
 void sway_ext_workspace_output_enable(struct sway_output *output);
 void sway_ext_workspace_output_disable(struct sway_output *output);
+
+/**
+ * Geometry of the virtual output the workspace belongs to. The usable area is
+ * relative to the physical output, the output area is in layout coordinates.
+ */
+struct wlr_box *workspace_get_output_area(struct sway_workspace *workspace);
+
+struct wlr_box *workspace_get_output_usable_area(struct sway_workspace *workspace);
+
+/**
+ * True when the virtual output of this workspace does not cover the whole
+ * physical output (ie. the physical output is split).
+ */
+bool workspace_is_split_output(struct sway_workspace *workspace);
+
+/** Move a workspace to another virtual output. */
+void workspace_move_to_virtual_output(struct sway_workspace *workspace,
+		struct sway_virtual_output *virtual_output);
 
 #endif

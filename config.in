@@ -30,6 +30,10 @@ set $menu wmenu-run
 #   output HDMI-A-1 resolution 1920x1080 position 1920,0
 #
 # You can get the names of your outputs by running: scrollmsg -t get_outputs
+#
+# An output can be split into virtual outputs, each with its own workspaces:
+#
+#   virtual_output HDMI-A-1 split right 0.5 10
 
 ### Idle configuration
 #
@@ -96,6 +100,7 @@ layout_heights [0.33333333 0.5 0.666666667 1.0]
 # center_horizontal_if_fits true
 # center_vertical_if_fits true
 # workspace_next_on_output_create_empty true
+# workspace_switch_wrapping true
 # xwayland_output_scale true
 # focus_wrapping no
 # focus_on_window_activation focus
@@ -107,20 +112,24 @@ layout_heights [0.33333333 0.5 0.666666667 1.0]
 # snap_respect_gaps_inner false
 # snap_respect_gaps_outer false
 # snap_border_overlap false
+# gesture_scroll_friction 0
+# infinite_speed_scale 1.0
 
 # Animations
 animations {
     enabled yes
+    crossfade yes
     default yes 300 var 3 [ 0.215 0.61 0.355 1 ]
     window_open yes 300 var 3 [ 0 0 1 1 ]
     window_move yes 300 var 3 [ 0.215 0.61 0.355 1 ] off 0.05 6 [0 0.6 0.4 0 1 0 0.4 -0.6 1 -0.6]
-    window_size yes 300 var 3 [ -0.35 0 0 0.5 ]
+    window_size yes spring 500 1
     workspace_switch yes 500 var simple [ 0.215 0.61 0.355 1 ]
     window_fullscreen yes 500 var simple [ 0.3 0.5 0.4 1 ]
     jump yes 500 var simple [ 0.215 0.61 0.355 1 ]
     layer_shell yes 300 var 3 [ 0 0 1 1 ]
     fade_in yes 300 var simple [ 0.32 0 0.67 0 ]
     fade_out yes 300 var simple [ 0.33 1 0.68 1 ]
+    gesture yes decay 8
     # You can also define curves for the following events
     # window_move_float
     # overview
@@ -149,6 +158,14 @@ animations {
     # Change normal to inverse to use left mouse button for resizing and right
     # mouse button for dragging.
     floating_modifier $mod normal
+
+    # Dragging a tiled window moves that window. While dragging, scroll the
+    # mouse wheel up or click the other mouse button to select its parent
+    # container instead.
+    # You can also select with the keyboard, binding the `tiling_drag_level`
+    # command to a key combination of your choice:
+    # bindsym $mod+Ctrl+bracketleft tiling_drag_level parent
+    # bindsym $mod+Ctrl+bracketright tiling_drag_level child
 
     # Reload the configuration file
     bindsym $mod+Shift+c reload
@@ -249,24 +266,25 @@ animations {
     bindsym $mod+Page_Up workspace prev_on_output
     bindsym $mod+Page_Down workspace next_on_output
 
-    # Split a workspace in two
-mode "wssplit" {
-    bindsym 1 workspace split v 0.25 10; mode default
-    bindsym Shift+1 workspace split h 0.25 10; mode default
-    bindsym 2 workspace split v 0.333333333 10; mode default
-    bindsym Shift+2 workspace split h 0.333333333 10; mode default
-    bindsym 3 workspace split v 0.5 10; mode default
-    bindsym Shift+3 workspace split h 0.5 10; mode default
-    bindsym 4 workspace split v 0.66666667 10; mode default
-    bindsym Shift+4 workspace split h 0.6666667 10; mode default
-    bindsym 5 workspace split v 0.75 10; mode default
-    bindsym Shift+5 workspace split h 0.75 10; mode default
-    bindsym r workspace split reset; mode default;
+    # Split a virtual output in two
+mode "vosplit" {
+    bindsym 1 virtual_output split right 0.25 10; mode default
+    bindsym Shift+1 virtual_output split down 0.25 10; mode default
+    bindsym 2 virtual_output split right 0.333333333 10; mode default
+    bindsym Shift+2 virtual_output split down 0.333333333 10; mode default
+    bindsym 3 virtual_output split right 0.5 10; mode default
+    bindsym Shift+3 virtual_output split down 0.5 10; mode default
+    bindsym 4 virtual_output split right 0.66666667 10; mode default
+    bindsym Shift+4 virtual_output split down 0.6666667 10; mode default
+    bindsym 5 virtual_output split right 0.75 10; mode default
+    bindsym Shift+5 virtual_output split down 0.75 10; mode default
+    bindsym r virtual_output split reset; mode default;
+    bindsym t virtual_output toggle; mode default;
 
     # Return to default mode
     bindsym Escape mode "default"
 }
-bindsym $mod+Shift+backslash mode "wssplit"
+bindsym $mod+Shift+backslash mode "vosplit"
 
 # Scaling
     # Workspace
@@ -424,6 +442,10 @@ mode "modifiers" {
     bindsym w set_mode fitfraction; mode default
     bindsym Shift+w set_mode fitsplit; mode default
     bindsym Ctrl+w set_mode nofit; mode default
+    bindsym f set_mode floating; mode default
+    bindsym Shift+f set_mode nofloating; mode default
+    bindsym i set_mode infinite; mode default
+    bindsym Shift+i set_mode noinfinite; mode default
 
     # Return to default mode
     bindsym Escape mode "default"
@@ -435,6 +457,7 @@ bindsym $mod+backslash mode "modifiers"
 #
 
 # focus_ring_length 0
+# focus_ring_wrap false
 
 # mode "focus_ring" {
 #     bindsym bracketleft focus_ring prev

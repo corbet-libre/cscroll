@@ -327,6 +327,10 @@ static size_t keyboard_keysyms_translated(struct sway_keyboard *keyboard,
 		xkb_keycode_t keycode, const xkb_keysym_t **keysyms,
 		uint32_t *modifiers) {
 	*modifiers = wlr_keyboard_get_modifiers(keyboard->wlr);
+	if (!keyboard->wlr->xkb_state) {
+		*keysyms = NULL;
+		return 0;
+	}
 	xkb_mod_mask_t consumed = xkb_state_key_get_consumed_mods2(
 		keyboard->wlr->xkb_state, keycode, XKB_CONSUMED_MODE_XKB);
 	*modifiers = *modifiers & ~consumed;
@@ -348,6 +352,10 @@ static size_t keyboard_keysyms_raw(struct sway_keyboard *keyboard,
 		xkb_keycode_t keycode, const xkb_keysym_t **keysyms,
 		uint32_t *modifiers) {
 	*modifiers = wlr_keyboard_get_modifiers(keyboard->wlr);
+	if (!keyboard->wlr->xkb_state) {
+		*keysyms = NULL;
+		return 0;
+	}
 
 	xkb_layout_index_t layout_index = xkb_state_key_get_layout(
 		keyboard->wlr->xkb_state, keycode);
@@ -503,6 +511,32 @@ static bool key_history_is_released(struct sway_keyboard *keyboard) {
 	return true;
 }
 
+static struct sway_binding *get_active_mode_binding(
+		struct sway_keyboard *keyboard, const struct key_info *keyinfo,
+		bool release, bool locked, bool inhibited, const char *input,
+		bool exact_input) {
+	list_t *sources = config->current_mode->sources;
+	for (int i = 0; i < sources->length; ++i) {
+		struct sway_mode *mode = sources->items[i];
+		struct sway_binding *binding = NULL;
+		get_active_binding(&keyboard->state_keycodes, mode->keycode_bindings,
+				&binding, keyinfo->code_modifiers, release, locked, inhibited,
+				input, false, keyboard->effective_layout);
+		get_active_binding(&keyboard->state_keysyms_raw, mode->keysym_bindings,
+				&binding, keyinfo->raw_modifiers, release, locked, inhibited,
+				input, false, keyboard->effective_layout);
+		get_active_binding(&keyboard->state_keysyms_translated,
+				mode->keysym_bindings, &binding, keyinfo->translated_modifiers,
+				release, locked, inhibited, input, false,
+				keyboard->effective_layout);
+		if (binding) {
+			bool generic = strcmp(binding->input, input) != 0;
+			return exact_input && generic ? NULL : binding;
+		}
+	}
+	return NULL;
+}
+
 static void handle_key_event(struct sway_keyboard *keyboard,
 		struct wlr_keyboard_key_event *event) {
 	struct sway_seat *seat = keyboard->seat_device->sway_seat;
@@ -546,22 +580,9 @@ static void handle_key_event(struct sway_keyboard *keyboard,
 
 	bool handled = false;
 	// Identify active release binding
-	struct sway_binding *binding_released = NULL;
-	get_active_binding(&keyboard->state_keycodes,
-			config->current_mode->keycode_bindings, &binding_released,
-			keyinfo.code_modifiers, true, locked,
-			shortcuts_inhibited, device_identifier,
-			exact_identifier, keyboard->effective_layout);
-	get_active_binding(&keyboard->state_keysyms_raw,
-			config->current_mode->keysym_bindings, &binding_released,
-			keyinfo.raw_modifiers, true, locked,
-			shortcuts_inhibited, device_identifier,
-			exact_identifier, keyboard->effective_layout);
-	get_active_binding(&keyboard->state_keysyms_translated,
-			config->current_mode->keysym_bindings, &binding_released,
-			keyinfo.translated_modifiers, true, locked,
-			shortcuts_inhibited, device_identifier,
-			exact_identifier, keyboard->effective_layout);
+	struct sway_binding *binding_released = get_active_mode_binding(keyboard,
+			&keyinfo, true, locked, shortcuts_inhibited, device_identifier,
+			exact_identifier);
 
 	if (binding_released && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		// We triggered a new key binding, update key history
@@ -584,21 +605,8 @@ static void handle_key_event(struct sway_keyboard *keyboard,
 	// Identify and execute active pressed binding
 	struct sway_binding *binding = NULL;
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		get_active_binding(&keyboard->state_keycodes,
-				config->current_mode->keycode_bindings, &binding,
-				keyinfo.code_modifiers, false, locked,
-				shortcuts_inhibited, device_identifier,
-				exact_identifier, keyboard->effective_layout);
-		get_active_binding(&keyboard->state_keysyms_raw,
-				config->current_mode->keysym_bindings, &binding,
-				keyinfo.raw_modifiers, false, locked,
-				shortcuts_inhibited, device_identifier,
-				exact_identifier, keyboard->effective_layout);
-		get_active_binding(&keyboard->state_keysyms_translated,
-				config->current_mode->keysym_bindings, &binding,
-				keyinfo.translated_modifiers, false, locked,
-				shortcuts_inhibited, device_identifier,
-				exact_identifier, keyboard->effective_layout);
+		binding = get_active_mode_binding(keyboard, &keyinfo, false, locked,
+				shortcuts_inhibited, device_identifier, exact_identifier);
 	}
 
 	// Set up (or clear) keyboard repeat for a pressed binding. Since the
@@ -1227,6 +1235,26 @@ void sway_keyboard_configure(struct sway_keyboard *keyboard) {
 
 }
 
+static struct wlr_keyboard *seat_find_other_keyboard(struct sway_seat *seat,
+		struct sway_keyboard *exclude) {
+	struct sway_keyboard_group *group;
+	wl_list_for_each(group, &seat->keyboard_groups, link) {
+		struct sway_keyboard *keyboard = group->seat_device->keyboard;
+		if (keyboard && keyboard != exclude && keyboard->wlr->keymap) {
+			return keyboard->wlr;
+		}
+	}
+	struct sway_seat_device *seat_device;
+	wl_list_for_each(seat_device, &seat->devices, link) {
+		struct sway_keyboard *keyboard = seat_device->keyboard;
+		if (keyboard && keyboard != exclude && !keyboard->wlr->group &&
+				keyboard->wlr->keymap) {
+			return keyboard->wlr;
+		}
+	}
+	return NULL;
+}
+
 void sway_keyboard_destroy(struct sway_keyboard *keyboard) {
 	if (!keyboard) {
 		return;
@@ -1234,9 +1262,12 @@ void sway_keyboard_destroy(struct sway_keyboard *keyboard) {
 	if (keyboard->wlr->group) {
 		sway_keyboard_group_remove(keyboard);
 	}
-	struct wlr_seat *wlr_seat = keyboard->seat_device->sway_seat->wlr_seat;
+	struct sway_seat *seat = keyboard->seat_device->sway_seat;
+	struct wlr_seat *wlr_seat = seat->wlr_seat;
 	if (wlr_seat_get_keyboard(wlr_seat) == keyboard->wlr) {
-		wlr_seat_set_keyboard(wlr_seat, NULL);
+		// Hand over to another keyboard, so that clients keep a keymap
+		wlr_seat_set_keyboard(wlr_seat,
+			seat_find_other_keyboard(seat, keyboard));
 	}
 	if (keyboard->keymap) {
 		xkb_keymap_unref(keyboard->keymap);

@@ -31,7 +31,9 @@
 #include "sway/server.h"
 #include "sway/tree/arrange.h"
 #include "sway/tree/container.h"
+#include "sway/tree/layout.h"
 #include "sway/tree/root.h"
+#include "sway/tree/virtual_output.h"
 #include "sway/tree/view.h"
 #include "sway/tree/workspace.h"
 #include "sway/desktop/transaction.h"
@@ -45,6 +47,12 @@ static void seat_device_destroy(struct sway_seat_device *seat_device) {
 	sway_tablet_destroy(seat_device->tablet);
 	sway_tablet_pad_destroy(seat_device->tablet_pad);
 	sway_switch_destroy(seat_device->switch_device);
+	struct sway_seat *seat = seat_device->sway_seat;
+	if (seat->swipe_scrolling && seat->swipe_device == seat_device->input_device) {
+		// Cancel any ongoing scrolling workspaces
+		seat->swipe_scrolling = false;
+		layout_scroll_cancel(seat);
+	}
 	wlr_cursor_detach_input_device(seat_device->sway_seat->cursor->cursor,
 		seat_device->input_device->wlr_device);
 	wl_list_remove(&seat_device->link);
@@ -77,6 +85,12 @@ static void handle_seat_destroy(struct wl_listener *listener, void *data) {
 	if (config != NULL && seat == config->handler_context.seat) {
 		config->handler_context.seat = input_manager_get_default_seat();
 	}
+
+	// Make sure to cancel any drags before destroying the cursor
+	layout_drag_set(seat, &seat->dragging, false);
+	layout_drag_set(seat, &seat->dnd, false);
+	layout_edge_pan_cancel(seat);
+
 	struct sway_seat_device *seat_device, *next;
 	wl_list_for_each_safe(seat_device, next, &seat->devices, link) {
 		seat_device_destroy(seat_device);
@@ -88,6 +102,9 @@ static void handle_seat_destroy(struct wl_listener *listener, void *data) {
 	}
 	sway_input_method_relay_finish(&seat->im_relay);
 	sway_cursor_destroy(seat->cursor);
+	// Make sure any ongoing activities end
+	seatop_end(seat);
+	layout_scroll_cancel(seat);
 	wl_list_remove(&seat->new_node.link);
 	wl_list_remove(&seat->request_start_drag.link);
 	wl_list_remove(&seat->start_drag.link);
@@ -242,6 +259,12 @@ static void handle_seat_node_destroy(struct wl_listener *listener, void *data) {
 
 	if (node->type == N_WORKSPACE) {
 		seat_node_destroy(seat_node);
+		if (seat->scroll_workspace == node->sway_workspace) {
+			layout_scroll_cancel(seat);
+		}
+		if (seat->edge_pan.workspace == node->sway_workspace) {
+			layout_edge_pan_cancel(seat);
+		}
 		// If an unmanaged or layer surface is focused when an output gets
 		// disabled and an empty workspace on the output was focused by the
 		// seat, the seat needs to refocus its focus inactive to update the
@@ -331,6 +354,9 @@ static struct sway_seat_node *seat_node_from_node(
 		// these don't get seat nodes ever
 		return NULL;
 	}
+	if (node->destroying) {
+		return NULL;
+	}
 
 	struct sway_seat_node *seat_node = NULL;
 	wl_list_for_each(seat_node, &seat->focus_stack, link) {
@@ -410,6 +436,9 @@ static void drag_handle_destroy(struct wl_listener *listener, void *data) {
 	drag->wlr_drag->data = NULL;
 	wl_list_remove(&drag->destroy.link);
 	free(drag);
+
+	// The drag kept the viewport of every workspace unlocked
+	layout_drag_set(seat, &seat->dnd, false);
 }
 
 static void handle_request_start_drag(struct wl_listener *listener,
@@ -453,6 +482,10 @@ static void handle_start_drag(struct wl_listener *listener, void *data) {
 
 	drag->destroy.notify = drag_handle_destroy;
 	wl_signal_add(&wlr_drag->events.destroy, &drag->destroy);
+
+	// Dragging from a client unlocks the viewport of every workspace until
+	// the drag ends, so the pointer can pan it to reach the place to drop
+	layout_drag_set(seat, &seat->dnd, true);
 
 	struct wlr_drag_icon *wlr_drag_icon = wlr_drag->icon;
 	if (wlr_drag_icon != NULL) {
@@ -1060,6 +1093,24 @@ void seat_configure_xcursor(struct sway_seat *seat) {
 		wlr_cursor_warp(seat->cursor->cursor, NULL, seat->cursor->cursor->x,
 			seat->cursor->cursor->y);
 	}
+
+	// Preload the high resolution theme used by the magnified cursor, to avoid
+	// a delay the first time the pointer is shaken. This runs every time the
+	// outputs are configured (no outputs exist yet when the config is first
+	// loaded), but themes that are already loaded aren't loaded again.
+	if (config->cursor_shake_magnify && seat->cursor->xcursor_manager) {
+		for (int i = 0; i < root->outputs->length; ++i) {
+			struct sway_output *sway_output = root->outputs->items[i];
+			struct wlr_output *output = sway_output->wlr_output;
+			float magnified_scale = output->scale * SWAY_CURSOR_SHAKE_MAGNIFY_SCALE;
+			if (!wlr_xcursor_manager_load(seat->cursor->xcursor_manager,
+					magnified_scale)) {
+				sway_log(SWAY_ERROR,
+					"Cannot load xcursor theme for output '%s' with scale %f",
+					output->name, magnified_scale);
+			}
+		}
+	}
 }
 
 bool seat_is_input_allowed(struct sway_seat *seat,
@@ -1120,6 +1171,9 @@ static void set_workspace(struct sway_seat *seat,
 
 void seat_set_raw_focus(struct sway_seat *seat, struct sway_node *node) {
 	struct sway_seat_node *seat_node = seat_node_from_node(seat, node);
+	if (!seat_node) {
+		return;
+	}
 	wl_list_remove(&seat_node->link);
 	wl_list_insert(&seat->focus_stack, &seat_node->link);
 	node_set_dirty(node);
@@ -1173,13 +1227,14 @@ static void seat_set_workspace_focus(struct sway_seat *seat, struct sway_node *n
 				}
 			}
 		}
-		if (container->fullscreen) {
-			container_set_fullscreen(container, FULLSCREEN_WORKSPACE);
-			node_set_dirty(&container->node);
-			node_set_dirty(&new_workspace->node);
+		if (new_workspace) {
+			if (container->fullscreen) {
+				container_set_fullscreen(container, FULLSCREEN_WORKSPACE);
+				node_set_dirty(&container->node);
+				node_set_dirty(&new_workspace->node);
+			}
+			container_raise_floating(container);
 		}
-		arrange_workspace(new_workspace);
-		container_raise_floating(container);
 	}
 	if (container && container->pending.workspace) {
 		if (container->pending.fullscreen_layout == FULLSCREEN_ENABLED &&
@@ -1195,6 +1250,10 @@ static void seat_set_workspace_focus(struct sway_seat *seat, struct sway_node *n
 
 	// Deny setting focus to a view which is hidden by a fullscreen container or global
 	if (container && container_obstructing_fullscreen_container(container)) {
+		if (new_workspace) {
+			// Full screen may have changed above
+			arrange_workspace(new_workspace);
+		}
 		return;
 	}
 
@@ -1217,6 +1276,7 @@ static void seat_set_workspace_focus(struct sway_seat *seat, struct sway_node *n
 	// Unfocus the previous focus
 	if (last_focus) {
 		seat_send_unfocus(last_focus, seat);
+		node_set_focus_warp(last_focus, FOCUS_WARP_NONE);
 		node_set_dirty(last_focus);
 		struct sway_node *parent = node_get_parent(last_focus);
 		if (parent) {
@@ -1239,6 +1299,15 @@ static void seat_set_workspace_focus(struct sway_seat *seat, struct sway_node *n
 	if (container) {
 		seat_set_raw_focus(seat, &container->node);
 		seat_send_focus(&container->node, seat);
+		if (new_workspace) {
+			// Focusing a floating/tiling container unlocks/locks the viewport
+			layout_locked_update(new_workspace, container);
+			// and focus can follow the mouse again after a gesture
+			layout_scroll_release_focus(new_workspace);
+			// Arrange now that the container has focus
+			arrange_workspace(new_workspace);
+			layout_show_container(container);
+		}
 	}
 
 	// emit ipc events
@@ -1250,11 +1319,11 @@ static void seat_set_workspace_focus(struct sway_seat *seat, struct sway_node *n
 
 	if (last_workspace && last_workspace != new_workspace) {
 		wlr_ext_workspace_handle_v1_set_active(last_workspace->ext_workspace,
-			workspace_is_visible(last_workspace));
+			workspace_is_visible_settled(last_workspace));
 	}
 	if (new_workspace) {
 		wlr_ext_workspace_handle_v1_set_active(new_workspace->ext_workspace,
-			workspace_is_visible(new_workspace));
+			workspace_is_visible_settled(new_workspace));
 	}
 
 	// Move sticky containers to new workspace
@@ -1300,6 +1369,15 @@ static void seat_set_workspace_focus(struct sway_seat *seat, struct sway_node *n
 
 	seat->has_focus = true;
 
+	// In maximized_virtual_output mode, focusing a workspace of a different
+	// virtual output, changes which one is active, recompute its geometry
+	if (new_workspace && new_workspace->virtual_output &&
+			new_workspace->virtual_output->output->maximize_virtual_output &&
+			(!last_workspace ||
+			 last_workspace->virtual_output != new_workspace->virtual_output)) {
+		arrange_output(new_workspace->virtual_output->output);
+	}
+
 	if (config->smart_gaps && new_workspace) {
 		// When smart gaps is on, gaps may change when the focus changes so
 		// the workspace needs to be arranged
@@ -1309,8 +1387,7 @@ static void seat_set_workspace_focus(struct sway_seat *seat, struct sway_node *n
 	if (config->align_reset_auto && last_workspace &&
 		last_workspace == new_workspace &&
 		layout_workspace_get_align(last_workspace) != ALIGN_NONE) {
-		// Reset alignment only if focused window is out of the viewport
-		if (container && !container_in_viewport(container)) {
+		if (container && !layout_alignment_keep(last_workspace, container)) {
 			layout_workspace_set_align(last_workspace, ALIGN_NONE);
 		}
 	}
@@ -1424,6 +1501,14 @@ void seat_unfocus_unless_client(struct sway_seat *seat, struct wl_client *client
 			wlr_seat_touch_point_clear_focus(seat->wlr_seat,
 					now.tv_nsec / 1000, point->touch_id);
 		}
+	}
+	// An unmanaged Xwayland surface can have keyboard focus without being
+	// the focused node
+	struct wlr_surface *keyboard_focus =
+		seat->wlr_seat->keyboard_state.focused_surface;
+	if (keyboard_focus &&
+			wl_resource_get_client(keyboard_focus->resource) != client) {
+		seat_set_focus_surface(seat, NULL, false);
 	}
 }
 
@@ -1614,7 +1699,13 @@ void seat_consider_warp_to_focus(struct sway_seat *seat) {
 	}
 
 	if (focus->type == N_CONTAINER) {
-		node_set_focus_warp(focus, FOCUS_WARP_DEFAULT);
+		// Force only if the container is not focused yet
+		if (config->mouse_warping == WARP_CONTAINER_ALWAYS &&
+				!focus->sway_container->current.focused) {
+			node_set_focus_warp(focus, FOCUS_WARP_FORCE);
+		} else {
+			node_set_focus_warp(focus, FOCUS_WARP_DEFAULT);
+		}
 	} else {
 		cursor_warp_to_workspace(seat->cursor, focus->sway_workspace);
 	}
@@ -1727,6 +1818,10 @@ void seatop_pinch_end(struct sway_seat *seat,
 
 void seatop_swipe_begin(struct sway_seat *seat,
 		struct wlr_pointer_swipe_begin_event *event) {
+	if (seat->swipe_scrolling) {
+		seat->swipe_scrolling = false;
+		layout_scroll_cancel(seat);
+	}
 	if (seat->seatop_impl->swipe_begin) {
 		seat->seatop_impl->swipe_begin(seat, event);
 	}
@@ -1741,6 +1836,15 @@ void seatop_swipe_update(struct sway_seat *seat,
 
 void seatop_swipe_end(struct sway_seat *seat,
 		struct wlr_pointer_swipe_end_event *event) {
+	if (seat->swipe_scrolling) {
+		seat->swipe_scrolling = false;
+		if (event->cancelled) {
+			layout_scroll_cancel(seat);
+		} else {
+			layout_scroll_end(seat);
+		}
+		return;
+	}
 	if (seat->seatop_impl->swipe_end) {
 		seat->seatop_impl->swipe_end(seat, event);
 	}

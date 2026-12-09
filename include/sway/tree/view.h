@@ -12,6 +12,7 @@
 #include "sway/input/input-manager.h"
 #include "sway/input/seat.h"
 
+struct sway_animation_spec;
 struct sway_container;
 struct sway_xdg_decoration;
 
@@ -75,6 +76,7 @@ struct sway_view {
 	struct wlr_scene_tree *scene_tree;
 	struct wlr_scene_tree *content_tree;
 	struct wlr_scene_tree *saved_surface_tree;
+	struct wlr_scene_tree *crossfade_tree; // old content of the view 
 	struct wlr_scene_buffer *output_handler;
 
 	struct wl_listener outputs_update;
@@ -83,6 +85,10 @@ struct sway_view {
 	struct wlr_ext_image_capture_source_v1 *image_capture_source;
 
 	struct sway_container *container; // NULL if unmapped and transactions finished
+	// Number of containers that point to the view. Its current container, and
+	// the ones it had before mapping again that are not destroyed yet.
+	// The view is not freed while there is one.
+	int ncontainers;
 	struct wlr_surface *surface; // NULL for unmapped views
 	struct sway_xdg_decoration *xdg_decoration;
 
@@ -178,6 +184,7 @@ struct sway_xwayland_view {
 	struct wl_listener request_configure;
 	struct wl_listener request_fullscreen;
 	struct wl_listener request_activate;
+	struct wl_listener request_close;
 	struct wl_listener set_title;
 	struct wl_listener set_class;
 	struct wl_listener set_role;
@@ -343,6 +350,13 @@ struct sway_view *view_from_wlr_xdg_surface(
 #if WLR_HAS_XWAYLAND
 struct sway_view *view_from_wlr_xwayland_surface(
 	struct wlr_xwayland_surface *xsurface);
+
+/**
+ * The position in the X11 screen of a view with its content at lx, ly in
+ * layout coordinates. It is the one used when configuring the view.
+ */
+void view_get_xwayland_position(struct sway_view *view, double lx, double ly,
+	int *x, int *y);
 #endif
 struct sway_view *view_from_wlr_surface(struct wlr_surface *surface);
 
@@ -395,6 +409,8 @@ void view_increment_content_scale(struct sway_view *view, double increment);
 
 bool view_is_content_scaled(struct sway_view *view);
 
+float view_get_surface_content_scale(struct wlr_surface *surface);
+
 void xdg_toplevel_tag_manager_v1_handle_set_tag(struct wl_listener *listener, void *data);
 
 void view_reconfigure(struct sway_view *view);
@@ -408,5 +424,12 @@ void view_get_animation_scales(struct sway_view *view, double *wscale, double *h
 double view_get_total_scale(struct sway_view *view);
 
 bool view_can_minimize_to_scratchpad(struct sway_view *view);
+
+/*
+ * Crossfade functions
+ */
+void view_begin_crossfade(struct sway_view *view, struct sway_animation_spec *spec);
+
+void view_end_crossfade(struct sway_view *view);
 
 #endif

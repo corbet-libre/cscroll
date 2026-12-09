@@ -3,7 +3,8 @@
 #include <string.h>
 #include <strings.h>
 #include <wlr/types/wlr_ext_workspace_v1.h>
-#include "sway/tree/workspace.h"
+#include "sway/desktop/animate.h"
+#include "sway/tree/virtual_output.h"
 #include "sway/ipc-server.h"
 #include "sway/layers.h"
 #include "sway/output.h"
@@ -38,46 +39,42 @@ static void restore_workspaces(struct sway_output *output) {
 
 		for (int j = 0; j < other->workspaces->length; j++) {
 			struct sway_workspace *ws = other->workspaces->items[j];
-			struct sway_output *highest =
-				workspace_output_get_highest_available(ws);
-			if (highest == output) {
+			struct sway_virtual_output *vo;
+			if (workspace_output_get_highest_available(ws, &vo) == output) {
 				workspace_detach(ws);
+				virtual_output_attach_workspace(vo, ws);
 				output_add_workspace(output, ws);
 				ipc_event_workspace(NULL, ws, "move");
 				j--;
 			}
 		}
 
-		if (other->workspaces->length == 0) {
-			char *next = workspace_next_name(other->wlr_output->name);
-			struct sway_workspace *ws = workspace_create(other, next);
-			free(next);
-			ipc_event_workspace(NULL, ws, "init");
-		}
+		output_virtual_outputs_populate(other);
 	}
 
 	// Saved workspaces
 	while (root->fallback_output->workspaces->length) {
 		struct sway_workspace *ws = root->fallback_output->workspaces->items[0];
+		struct sway_virtual_output *vo;
 		workspace_detach(ws);
+		if (workspace_output_get_highest_available(ws, &vo) == output) {
+			virtual_output_attach_workspace(vo, ws);
+		}
 		output_add_workspace(output, ws);
 
 		// If the floater was made floating while on the NOOP output, its width
 		// and height will be zero and it should be reinitialized as a floating
 		// container to get the appropriate size and location. Additionally, if
-		// the floater is wider or taller than the output or is completely
-		// outside of the output's bounds, do the same as the output layout has
-		// likely changed and the maximum size needs to be checked and the
-		// floater re-centered
+		// the floater is wider or taller than the output, do the same as the
+		// output layout has likely changed and the maximum size needs to be
+		// checked and the floater re-centered.
+		// A floater can be anywhere on the canvas of its workspace, so being
+		// out of the output's bounds is not a reason to move it
 		for (int i = 0; i < ws->floating->length; i++) {
 			struct sway_container *floater = ws->floating->items[i];
 			if (floater->pending.width == 0 || floater->pending.height == 0 ||
 					floater->pending.width > output->width ||
-					floater->pending.height > output->height ||
-					floater->pending.x > output->lx + output->width ||
-					floater->pending.y > output->ly + output->height ||
-					floater->pending.x + floater->pending.width < output->lx ||
-					floater->pending.y + floater->pending.height < output->ly) {
+					floater->pending.height > output->height) {
 				container_floating_resize_and_center(floater);
 			}
 		}
@@ -132,6 +129,7 @@ struct sway_output *output_create(struct wlr_output *wlr_output) {
 	if (failed) {
 		destroy_scene_layers(output);
 		wlr_scene_output_destroy(output->scene_output);
+		node_map_remove(&output->node);
 		free(output);
 		return NULL;
 	}
@@ -147,6 +145,8 @@ struct sway_output *output_create(struct wlr_output *wlr_output) {
 	output->current.workspaces = create_list();
 	wl_list_init(&output->layer_surfaces);
 
+	output_virtual_outputs_create(output);
+
 	return output;
 }
 
@@ -157,16 +157,17 @@ void output_enable(struct sway_output *output) {
 	struct wlr_output *wlr_output = output->wlr_output;
 	output->enabled = true;
 	list_add(root->outputs, output);
+	output_animation_clock_init(output);
 
 	sway_ext_workspace_output_enable(output);
+	virtual_outputs_apply_config();
 	restore_workspaces(output);
 
-	struct sway_workspace *ws = NULL;
 	if (!output->workspaces->length) {
 		// Create workspace
 		char *ws_name = workspace_next_name(wlr_output->name);
 		sway_log(SWAY_DEBUG, "Creating default workspace %s", ws_name);
-		ws = workspace_create(output, ws_name);
+		struct sway_workspace *ws = workspace_create(output, ws_name);
 		// Set each seat's focus if not already set
 		struct sway_seat *seat = NULL;
 		wl_list_for_each(seat, &server.input->seats, link) {
@@ -177,13 +178,7 @@ void output_enable(struct sway_output *output) {
 		free(ws_name);
 		ipc_event_workspace(NULL, ws, "init");
 	}
-
-	if (ws && config->default_orientation == L_NONE) {
-		// Since the output transformation and resolution could have changed
-		// due to applying the output config, the previously set layout for the
-		// created workspace may not be correct for `default_orientation auto`
-		layout_set_type(ws, output_get_default_layout(output));
-	}
+	output_virtual_outputs_populate(output);
 
 	wl_signal_emit_mutable(&root->events.new_node, &output->node);
 }
@@ -217,10 +212,12 @@ static void output_evacuate(struct sway_output *output) {
 	while (output->workspaces->length) {
 		struct sway_workspace *workspace = output->workspaces->items[0];
 
+		workspace_virtual_output_raise_priority(workspace);
 		workspace_detach(workspace);
 
+		struct sway_virtual_output *new_vo;
 		struct sway_output *new_output =
-			workspace_output_get_highest_available(workspace);
+			workspace_output_get_highest_available(workspace, &new_vo);
 		if (!new_output) {
 			new_output = fallback_output;
 		}
@@ -246,6 +243,7 @@ static void output_evacuate(struct sway_output *output) {
 		}
 
 		workspace_output_add_priority(workspace, new_output);
+		virtual_output_attach_workspace(new_vo, workspace);
 		output_add_workspace(new_output, workspace);
 		output_sort_workspaces(new_output);
 		ipc_event_workspace(NULL, workspace, "move");
@@ -267,13 +265,14 @@ void output_destroy(struct sway_output *output) {
 				"Tried to free output which still had a wlr_output")) {
 		return;
 	}
-	if (!sway_assert(output->node.ntxnrefs == 0, "Tried to free output "
-				"which is still referenced by transactions")) {
+	if (!sway_assert(output->node.refs == 0, "Tried to free output "
+				"which is still referenced")) {
 		return;
 	}
 	node_map_remove(&output->node);
 
 	destroy_scene_layers(output);
+	output_virtual_outputs_destroy(output);
 	list_free(output->workspaces);
 	list_free(output->current.workspaces);
 	list_free_items_and_destroy(output->scroller_options.heights);
@@ -301,6 +300,9 @@ void output_disable(struct sway_output *output) {
 
 	destroy_layers(output);
 	output_evacuate(output);
+	// The animations happening in this output continue in another output, or
+	// end if there is none left
+	output_animation_clock_finish(output);
 	sway_ext_workspace_output_disable(output);
 }
 
@@ -341,27 +343,15 @@ void output_add_workspace(struct sway_output *output,
 	if (workspace->output) {
 		workspace_detach(workspace);
 	}
+	if (!workspace->virtual_output) {
+		virtual_output_attach_workspace(
+			output_virtual_outputs_get_active(output), workspace);
+	}
 	list_add(output->workspaces, workspace);
 	workspace->output = output;
-	// Every output move (including evacuation and restoration) comes through
-	// here. The fallback output is only storage while no real output is enabled.
-	if (config->layout_follow_output && output != root->fallback_output) {
-		enum sway_container_layout type = output_get_default_layout(output);
-		const bool axis_changes = layout_get_type(workspace) != type;
-		layout_set_type(workspace, type);
-		workspace->layout.modifiers.mode = type;
-		if (axis_changes) {
-			// Sizes transpose with the axis, or a column made for a landscape output
-			// becomes a half-width, full-height row on a portrait one.
-			layout_transpose_fractions(workspace);
-		}
-		for (int i = 0; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			con->pending.layout = type == L_HORIZ ? L_VERT : L_HORIZ;
-			container_update_representation(con);
-		}
-		workspace_update_representation(workspace);
-	}
+	output_virtual_outputs_update_geometry(output);
+	// Every output move (including evacuation and restoration) comes through here.
+	layout_follow_output(workspace);
 	if (workspace->output && workspace->output->ext_workspace_group) {
 		wlr_ext_workspace_handle_v1_set_group(workspace->ext_workspace,
 			workspace->output->ext_workspace_group);

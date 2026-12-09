@@ -7,17 +7,29 @@
 
 struct seatop_move_floating_event {
 	struct sway_container *con;
-	double x, y;	// original container position
-	double cx, cy;	// original cursor position
+	// Container position relative to the cursor
+	double dx, dy;
 };
+
+// The position of the cursor in the layout coordinates of con
+static void cursor_layout_coords(struct sway_seat *seat, struct sway_container *con,
+		double *x, double *y) {
+	*x = seat->cursor->cursor->x;
+	*y = seat->cursor->cursor->y;
+	struct sway_workspace *ws = con->pending.workspace;
+	if (ws) {
+		layout_container_screen_to_layout(con, ws, true, x, y);
+	}
+}
 
 static void finalize_move(struct sway_seat *seat) {
 	struct seatop_move_floating_event *e = seat->seatop_data;
 
+	transaction_untrack_container(e->con);
 	// We "move" the container to its own location
 	// so it discovers its output again.
-	container_floating_move_to(e->con, e->con->pending.x, e->con->pending.y, true);
-	animation_set_type(ANIMATION_WINDOW_MOVE_FLOAT);
+	container_floating_move_to(e->con, e->con->pending.x, e->con->pending.y, false);
+	transaction_set_animation(ANIMATION_WINDOW_MOVE_FLOAT);
 	transaction_commit_dirty();
 
 	seatop_begin_default(seat);
@@ -40,22 +52,21 @@ static void handle_tablet_tool_tip(struct sway_seat *seat,
 }
 static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
 	struct seatop_move_floating_event *e = seat->seatop_data;
-	struct wlr_cursor *cursor = seat->cursor->cursor;
-	double cx = cursor->x;
-	double cy = cursor->y;
-	double scale = 1.0;
-	struct sway_workspace *workspace = e->con->pending.workspace;
-	if (workspace) {
-		if (layout_overview_workspaces_enabled()) {
-			layout_overview_workspaces_local_to_global(workspace, &cx, &cy);
-		}
-		if (layout_scale_enabled(workspace)) {
-			scale = layout_scale_get(workspace);
-		}
-	}
-	container_floating_move_to(e->con, e->x + (cx - e->cx) / scale, e->y + (cy - e->cy) / scale, true);
-	animation_set_type(ANIMATION_DISABLED);
+	double cx, cy;
+	cursor_layout_coords(seat, e->con, &cx, &cy);
+	container_floating_move_to(e->con, cx + e->dx, cy + e->dy, true);
+	transaction_track_container(e->con);
+	transaction_set_animation(ANIMATION_DISABLED);
 	transaction_commit_dirty();
+	layout_edge_pan_update(seat);
+}
+
+static void handle_end(struct sway_seat *seat) {
+	struct seatop_move_floating_event *e = seat->seatop_data;
+	transaction_untrack_container(e->con);
+	// Viewports are not unlocked by this drag any more
+	container_floating_set_dragging(e->con, false);
+	layout_drag_set(seat, &seat->dragging, false);
 }
 
 static void handle_unref(struct sway_seat *seat, struct sway_container *con) {
@@ -69,7 +80,9 @@ static const struct sway_seatop_impl seatop_impl = {
 	.button = handle_button,
 	.pointer_motion = handle_pointer_motion,
 	.tablet_tool_tip = handle_tablet_tool_tip,
+	.end = handle_end,
 	.unref = handle_unref,
+	.allow_edge_pan = true,
 };
 
 void seatop_begin_move_floating(struct sway_seat *seat,
@@ -82,22 +95,22 @@ void seatop_begin_move_floating(struct sway_seat *seat,
 	if (!e) {
 		return;
 	}
-	double cx = cursor->cursor->x;
-	double cy = cursor->cursor->y;
-	if (layout_overview_workspaces_enabled() && con->pending.workspace) {
-		layout_overview_workspaces_local_to_global(con->pending.workspace, &cx, &cy);
-	}
 	e->con = con;
-	e->x = con->pending.x;
-	e->y = con->pending.y;
-	e->cx = cx;
-	e->cy = cy;
+	double cx, cy;
+	cursor_layout_coords(seat, con, &cx, &cy);
+	e->dx = con->pending.x - cx;
+	e->dy = con->pending.y - cy;
 
 	seat->seatop_impl = &seatop_impl;
 	seat->seatop_data = e;
 
+	// Dragging a window unlocks the viewport of every workspace, and the
+	// window is not clipped to its output
+	container_floating_set_dragging(con, true);
+	layout_drag_set(seat, &seat->dragging, true);
+
 	container_raise_floating(con);
-	animation_set_type(ANIMATION_DISABLED);
+	transaction_set_animation(ANIMATION_DISABLED);
 	transaction_commit_dirty();
 
 	cursor_set_image(cursor, "grab", NULL);

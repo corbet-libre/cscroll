@@ -117,6 +117,8 @@ struct sway_mode {
 	list_t *mouse_bindings;
 	list_t *switch_bindings;
 	list_t *gesture_bindings;
+	list_t *imports; // names of the imported modes
+	list_t *sources; // struct sway_mode, mode and imports in order of precedence
 	bool pango;
 };
 
@@ -345,6 +347,20 @@ struct workspace_config {
 	struct sway_scroller_modifiers layout_default_modifiers;
 };
 
+/**
+ * Stores configuration for a virtual output, regardless of whether the virtual
+ * output exists.
+ */
+struct virtual_output_config {
+	char *name;
+	enum wlr_direction direction;
+	double fraction;
+	int gap;
+	// Overrides for its workspaces
+	enum sway_container_layout layout_type;
+	struct sway_scroller_modifiers layout_default_modifiers;
+};
+
 enum pango_markup_config {
 	PANGO_MARKUP_DISABLED = false,
 	PANGO_MARKUP_ENABLED = true,
@@ -493,6 +509,7 @@ enum mouse_warping_mode {
 	WARP_NO,
 	WARP_OUTPUT,
 	WARP_CONTAINER,
+	WARP_CONTAINER_ALWAYS,
 };
 
 enum alignment {
@@ -507,6 +524,8 @@ enum xwayland_mode {
 	XWAYLAND_MODE_IMMEDIATE,
 };
 
+struct sway_animation_config;
+
 /**
  * The configuration struct. The result of loading a config file.
  */
@@ -518,6 +537,7 @@ struct sway_config {
 	list_t *bars;
 	list_t *cmd_queue;
 	list_t *workspace_configs;
+	list_t *virtual_output_configs;
 	list_t *output_configs;
 	list_t *input_configs;
 	list_t *input_type_configs;
@@ -560,6 +580,7 @@ struct sway_config {
 	enum focus_follows_mouse_mode focus_follows_mouse;
 	enum mouse_warping_mode mouse_warping;
 	enum focus_wrapping_mode focus_wrapping;
+	bool workspace_switch_wrapping;
 	bool active;
 	bool failed;
 	bool reloading;
@@ -647,10 +668,14 @@ struct sway_config {
 	bool snap_respect_gaps_outer;
 	bool snap_border_overlap;
 	int focus_ring_length;
+	bool focus_ring_wrap;
 	bool gesture_scroll_enable;
 	uint32_t gesture_scroll_fingers;
 	float gesture_scroll_sentitivity;
 	float gesture_scroll_sentitivity_mouse;
+	float gesture_scroll_friction;
+	float infinite_speed_scale;
+	struct sway_animation_config *animations;
 	struct {
 		int border_radius;
 		bool dim;
@@ -675,7 +700,7 @@ struct sway_config {
 	struct xkb_state *keysym_translation_state;
 
 	// Context for command handlers
-	struct {
+	struct sway_handler_context {
 		struct input_config *input_config;
 		struct output_config *output_config;
 		struct seat_config *seat_config;
@@ -807,6 +832,16 @@ void free_switch_binding(struct sway_switch_binding *binding);
 
 void free_gesture_binding(struct sway_gesture_binding *binding);
 
+bool binding_key_compare(struct sway_binding *binding_a,
+		struct sway_binding *binding_b);
+
+bool binding_switch_compare(struct sway_switch_binding *binding_a,
+		struct sway_switch_binding *binding_b);
+
+struct sway_mode *mode_find(const char *name);
+
+struct sway_mode *mode_create(const char *name, bool pango);
+
 void seat_execute_command(struct sway_seat *seat, struct sway_binding *binding);
 
 void load_swaybar(struct bar_config *bar);
@@ -820,6 +855,8 @@ void free_bar_config(struct bar_config *bar);
 void free_bar_binding(struct bar_binding *binding);
 
 void free_workspace_config(struct workspace_config *wsc);
+
+void free_virtual_output_config(struct virtual_output_config *voc);
 
 /**
  * Updates the value of config->font_height based on the metrics for title's

@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
+#include "sway/desktop/animation.h"
 #include "sway/tree/view.h"
 
 struct sway_layer_surface_state {
@@ -34,11 +35,8 @@ struct sway_layer_surface {
 	struct sway_layer_surface_state current;
 	struct sway_layer_surface_state pending;
 
-	// Animation variables
 	struct {
-		double x0, y0, w0, h0;
-		double xt, yt, wt, ht;
-		double w1, h1;
+		struct sway_animated_variable x, y, w, h;
 	} animation;
 };
 
@@ -49,7 +47,6 @@ struct sway_layer_popup {
 	struct sway_layer_surface *toplevel;
 
 	struct wl_listener destroy;
-	struct wl_listener node_destroy;
 	struct wl_listener new_popup;
 	struct wl_listener commit;
 	struct wl_listener reposition;
@@ -57,11 +54,8 @@ struct sway_layer_popup {
 	struct sway_layer_surface_state current;
 	struct sway_layer_surface_state pending;
 
-	// Animation variables
 	struct {
-		double x0, y0, w0, h0;
-		double xt, yt, wt, ht;
-		double w1, h1;
+		struct sway_animated_variable x, y, w, h;
 	} animation;
 };
 
@@ -77,5 +71,14 @@ void destroy_layers(struct sway_output *output);
 void layer_surface_get_box(struct sway_layer_surface *surface, struct wlr_box *box);
 
 void layer_popup_get_box(struct sway_layer_popup *popup, struct wlr_box *box);
+
+/**
+ * Destroy a layer surface or popup that was left alive by its destroy handler
+ * because a transaction still referenced its node. Only called from
+ * transaction_destroy() when nothing references it any more.
+ */
+void layer_surface_destroy(struct sway_layer_surface *surface);
+
+void layer_popup_destroy(struct sway_layer_popup *popup);
 
 #endif

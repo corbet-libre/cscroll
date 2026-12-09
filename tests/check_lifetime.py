@@ -117,6 +117,11 @@ def check(binary, client_binary, scenario, phase):
                             time.sleep(0.6)
                         command(client, "remap")
                     command(client, "destroy-view")
+                    # A stale fade-out entry is only touched by later transactions
+                    # and animation frames, so force a few after the view is gone.
+                    for number in (2, 1, 2, 1):
+                        assert ipc.command(f"workspace number {number}")[0]["success"]
+                        time.sleep(0.3)
                 elif scenario == "layer":
                     command(client, "resize")
                     if phase == "animation":

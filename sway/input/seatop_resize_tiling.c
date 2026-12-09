@@ -3,7 +3,7 @@
 #include <wlr/util/edges.h>
 #include "sway/commands.h"
 #include "sway/desktop/transaction.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "sway/input/cursor.h"
 #include "sway/input/seat.h"
 #include "sway/tree/arrange.h"
@@ -64,7 +64,7 @@ static void handle_button(struct sway_seat *seat, uint32_t time_msec,
 			arrange_workspace(e->con->pending.workspace);
 			layout_tiling_resize_callback(e->con);
 		}
-		animation_set_type(ANIMATION_WINDOW_SIZE);
+		transaction_set_animation(ANIMATION_WINDOW_SIZE);
 		transaction_commit_dirty();
 		seatop_begin_default(seat);
 	}
@@ -76,6 +76,14 @@ static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
 	int amount_y = 0;
 	int moved_x = seat->cursor->cursor->x - e->ref_lx;
 	int moved_y = seat->cursor->cursor->y - e->ref_ly;
+	if (e->con->pending.workspace) {
+		// The pointer moves in screen pixels, the container in layout units
+		const double scale =
+			layout_transform_workspace_scale(e->con->pending.workspace, true) *
+			layout_overview_workspaces_scale(e->con->pending.workspace);
+		moved_x = round(moved_x / scale);
+		moved_y = round(moved_y / scale);
+	}
 
 	if (e->edge_x) {
 		if (e->edge_x & WLR_EDGE_LEFT) {
@@ -94,7 +102,7 @@ static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
 		e->con->pending.height = fmax(fmin(amount_y, e->max_height), e->min_height);
 	}
 	arrange_resized_container(e->con);
-	animation_set_type(ANIMATION_DISABLED);
+	transaction_set_animation(ANIMATION_DISABLED);
 	transaction_commit_dirty();
 }
 
@@ -154,7 +162,7 @@ void seatop_begin_resize_tiling(struct sway_seat *seat,
 	seat->seatop_impl = &seatop_impl;
 	seat->seatop_data = e;
 
-	animation_set_type(ANIMATION_DISABLED);
+	transaction_set_animation(ANIMATION_DISABLED);
 	transaction_commit_dirty();
 	wlr_seat_pointer_notify_clear_focus(seat->wlr_seat);
 }
