@@ -37,7 +37,7 @@ PK=(sudo env ASSUME_ALWAYS_YES=yes PKG_CACHEDIR=/cache/pkg pkg)
 PKGS=(meson ninja pkgconf basu json-c libevdev pcre2 cairo pango gdk-pixbuf2 lcms2 wayland wayland-protocols
   libxkbcommon libxcb evdev-proto libepoll-shim libudev-devd libdrm mesa-libs libdisplay-info libliftoff seatd
   libinput libX11 pixman xcb-util-wm xcb-util-errors xcb-util-renderutil xwayland hwdata lua54 readline
-  foot grim wayvnc xkeyboard-config dejavu gdb jq)
+  swaybg foot grim wayvnc xkeyboard-config dejavu gdb jq)
 if ! "${PK[@]}" install -y "${PKGS[@]}" > "$OUT/pkg-install.log" 2>&1; then
   tail -20 "$OUT/pkg-install.log"
   fail packages "pkg install failed"
