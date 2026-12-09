@@ -130,6 +130,8 @@ if [ -n "$CBAR_URL" ]; then
   mkdir -p "$C"
   (cd "$C" && { [ -d .git ] || git init -q .; } && git fetch -q --depth 1 "$CBAR_URL" "$CBAR_REV" && git checkout -q --force --detach FETCH_HEAD) || res "cbar fetch" FAIL "$CBAR_URL $CBAR_REV"
   export CARGO_HOME=$CACHE/cargo-home CARGO_TARGET_DIR=$CACHE/cbar-target
+  # C build scripts (cc crate) do not add pkg-config include paths; FreeBSD's packages live under /usr/local, outside clang's default paths
+  export CFLAGS="${CFLAGS:-} -I/usr/local/include" LDFLAGS="${LDFLAGS:-} -L/usr/local/lib"
   cargo -V; rustc -V
   start=$SECONDS
   if (cd "$C" && cargo build --locked --keep-going --bin cbard > "$OUT/cbar-build.log" 2>&1); then
@@ -145,7 +147,7 @@ if [ -n "$CBAR_URL" ]; then
       CBAR_BIN=$CARGO_TARGET_DIR/debug/cbard
     else
       grep -E '^error|failed to run custom build command|could not compile' "$OUT/cbar-build2.log" | sort -u | head -40
-      grep -A25 'failed to run custom build command' "$OUT/cbar-build2.log" | grep -iE 'error|not found|unsupported|cmake|missing' | head -20
+      grep -A40 'failed to run custom build command' "$OUT/cbar-build2.log" | grep -iE 'error|not found|unsupported|panicked|fatal|missing' | head -20
       res "cbar build (default minus bluetooth)" FAIL "$(grep -E 'could not compile|failed to run custom build' "$OUT/cbar-build2.log" | sort -u | tr '\n' ' ' | head -c 400)"
     fi
   fi
