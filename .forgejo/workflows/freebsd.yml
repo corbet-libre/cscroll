@@ -1,0 +1,29 @@
+# FreeBSD build and headless run check of scroll (and a build check of cbar).
+# Runs on the FreeBSD build machine; .ci/freebsd/run.sh does the work.
+name: freebsd
+on:
+  push:
+    branches: ['hold/freebsd']
+  workflow_dispatch:
+jobs:
+  scroll:
+    runs-on: freebsd
+    steps:
+      - name: Fetch the exact commit
+        shell: bash
+        run: |
+          set -eu
+          src="${CI_SOURCE_ROOT:-$HOME/src}/cscroll"
+          mkdir -p "$src"
+          cd "$src"
+          [ -d .git ] || git init -q .
+          git fetch -q --depth 1 "${{ github.server_url }}/${{ github.repository }}.git" "${{ github.sha }}"
+          git checkout -q --force --detach FETCH_HEAD
+          git clean -q -ffdx
+          echo "SRC=$src" >> "$GITHUB_ENV"
+      - name: Build, run headless, compare
+        shell: bash
+        env:
+          CBAR_URL: ${{ github.server_url }}/corbet-fsl/cbar.git
+          CBAR_REV: c0221c7e45ee589371bf3ebe8ab53c70098dea46
+        run: bash "$SRC/.ci/freebsd/run.sh"
