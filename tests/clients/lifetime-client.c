@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: MIT AND Apache-2.0
 #define _GNU_SOURCE
+#ifdef __FreeBSD__
+/* memfd_create() and MFD_CLOEXEC are BSD-visible only; the project-wide _POSIX_C_SOURCE and _C11_SOURCE hide them */
+#undef _POSIX_C_SOURCE
+#undef _C11_SOURCE
+#endif
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
