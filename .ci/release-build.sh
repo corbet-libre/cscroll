@@ -39,11 +39,11 @@ nixpkgs=b7c2ada94fe99c15b0dbcf4d11fd7850b957a436
 src=github:NixOS/nixpkgs/$nixpkgs
 # Two buildEnvs: the tools (compiler, meson, ninja, ...) and the libraries. One combined buildEnv
 # over the whole set links nothing ("created 0 symlinks") -- the two split cleanly.
-tools=(meson ninja pkg-config patchelf zstd scdoc gzip stdenv.cc python3)
+tools=(meson ninja pkg-config patchelf zstd scdoc gzip glslang stdenv.cc python3)
 libs=(
   json_c pcre2 wayland wayland-scanner wayland-protocols libxkbcommon
   cairo pango gdk-pixbuf pixman libevdev libinput libdrm
-  mesa libglvnd vulkan-loader seatd libdisplay-info libliftoff
+  mesa libglvnd libgbm vulkan-loader vulkan-headers seatd libdisplay-info libliftoff
   systemdLibs hwdata lua5_4 readline lcms2
   glib fontconfig freetype harfbuzz libcap
   libxcb xcbutilwm xcbutilerrors xcbutilrenderutil xcbutilimage
@@ -67,13 +67,19 @@ export PATH="$tool_path/bin:$lib_path/bin:$PATH"
 # PKG_CONFIG_PATH below therefore cannot see it and, with man-pages=auto, meson
 # silently skipped every man page in v0.1.0. Expose just that one file (via a
 # symlink in the rewritten-pkgconfig dir below) rather than the whole tools
-# env: the tools env also carries python3.pc & friends, and wlroots keys its
-# renderer autodetection off pkg-config probes (render/meson.build: 'auto'
-# tries gles2 then vulkan) -- adding the tools dirs flipped v0.1.1's scroll
-# from (v0.1.0) no-EGL/no-vulkan to a Vulkan build. The renderers are pinned
-# empty below (-Dwlroots:renderers=[]) to v0.1.0's actual set (pixman only:
-# no EGL/GBM/Vulkan NEEDED, no vk* symbols), so the build no longer depends on
-# which host headers happen to be visible. Keep the host path libs-only.
+# env: the tools env also carries python3.pc & friends. Keep the host path
+# libs-only.
+#
+# Renderers: v0.1.0 and the first v0.1.1 build shipped pixman-only wlroots, the
+# release the desktops cannot use (they render with gles2 from nixscroll's
+# source build). The renderers, the allocators and the backends are now named
+# explicitly in the meson setup below, so that no autodetection decides what is
+# built, and the release check after the staging fails the release unless the
+# shipped binary really carries the gles2 renderer and links EGL, GLESv2, gbm and
+# vulkan. The libs env holds what those need: libglvnd (EGL, GLESv2 and their
+# pkg-config files), libgbm (gbm.pc), vulkan-loader and vulkan-headers, mesa;
+# glslang (the vulkan renderer's shader compiler, a native tool) is in the
+# tools env.
 export PKG_CONFIG_PATH="$lib_path/lib/pkgconfig:$lib_path/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export PKG_CONFIG_SYSTEM_LIBRARY_PATH="$lib_path/lib"
 export NIX_CFLAGS_COMPILE="-I$lib_path/include"
@@ -123,7 +129,9 @@ export SOURCE_DATE_EPOCH=$commit_time
 export ZERO_AR_DATE=1
 meson setup "$work/build" --prefix=/usr --sysconfdir=/etc --force-fallback-for=wlroots \
   -Dwlroots:default_library=static -Dbuildtype=release \
-  '-Dwlroots:renderers=[]' \
+  "-Dwlroots:renderers=['gles2','vulkan']" \
+  "-Dwlroots:allocators=['gbm','udmabuf']" \
+  "-Dwlroots:backends=['drm','libinput','x11']" \
   -Dman-pages=enabled \
   -Drelease-version="$release_version_str" \
   -Dc_args="-I$lib_path/include -g0 -ffile-prefix-map=$work=. -ffile-prefix-map=$root=. -Wno-error=date-time -Wno-date-time"
@@ -213,6 +221,27 @@ PY
 # Scripts (the IPC helper) keep a generic shebang: no /nix/store/ path either.
 if grep -rn --binary-files=without-match "/nix/store/" "$stage" ; then
   echo "/nix/store/ string left in a shipped file" >&2; exit 1; fi
+
+# Release check: the binary that ships must render on the GPU. wlroots is linked static, so the
+# renderers are in .../bin/scroll itself and the GPU libraries are NEEDED entries (libEGL via libglvnd,
+# libGLESv2, libgbm, libvulkan: the host's GPU stack resolves them; they are not bundled). A pixman-only
+# build (v0.1.0) has none of them and says "The pixman renderer is severely limited"; it must never
+# be released. Fails loudly, naming what is missing.
+python3 - "$stage/usr/bin/scroll" readelf <<'PY'
+import re, subprocess, sys
+binary, readelf = sys.argv[1], sys.argv[2]
+dyn = subprocess.run([readelf, "-d", binary], capture_output=True, text=True, check=True).stdout
+needed = set(re.findall(r"Shared library: \[([^\]]+)\]", dyn))
+print("release check: NEEDED " + " ".join(sorted(needed)), file=sys.stderr)
+missing = [lib for lib in ("libEGL.so.1", "libGLESv2.so.2", "libgbm.so.1", "libvulkan.so.1") if lib not in needed]
+data = open(binary, "rb").read()
+for text in (b"Creating GLES2 renderer", b"Failed to create a GLES2 renderer", b"The vulkan renderer is only experimental"):
+    if text not in data:
+        missing.append("string: " + text.decode())
+if missing:
+    print("release check failed: " + binary + " is not a GPU-rendering build, missing: " + ", ".join(missing), file=sys.stderr)
+    sys.exit(1)
+PY
 
 # Reproducible tarball: sorted entries, each member once (--no-recursion: the list already names
 # every directory and file), fixed modes from the umask 022 at the top, owner 0:0, mtime from the
