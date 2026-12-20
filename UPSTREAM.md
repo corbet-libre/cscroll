@@ -17,6 +17,16 @@ Last synchronized upstream commit: `14f1ac948695e8e4587c6078180ce9a12891120b`
 upstream tree plus the ledger below, and the message of the last
 `Sync with upstream scroll master` commit names the same upstream commit.
 
+The release number (`0.1.0` at the time of writing) comes from
+`.ci/package.json` and is this fork's own series; `scroll --version` keeps
+reporting upstream's version with the upstream commit. Two places carry
+that split for the release build: `meson_options.txt` (and the last lines
+of the version computation in `meson.build`) hold the `release-version`
+option that overrides the compiled-in version string, and
+`.ci/release-build.sh` reads the `Last synchronized upstream commit` line
+of this file to pass it — so a sync must keep that line's form (full
+40-hex commit in backticks, then the date in the parenthesis after it).
+
 A sync is recorded as one commit on top of `main`, not as a merge with
 upstream's history, so upstream's commits are not imported one by one and the
 upstream tip is not an ancestor of `main`. For that reason a plain

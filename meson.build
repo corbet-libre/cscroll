@@ -3,7 +3,7 @@
 project(
 	'scroll',
 	'c',
-	version: '1.13.0',
+	version: '1.13-dev',
 	license: ['MIT', 'Apache-2.0'],
 	meson_version: '>=1.3',
 	default_options: [
@@ -172,6 +172,9 @@ if git.found()
 			git_branch.stdout().strip(),
 		)
 	endif
+endif
+if get_option('release-version') != ''
+	version = '"@0@"'.format(get_option('release-version'))
 endif
 add_project_arguments('-DSWAY_VERSION=@0@'.format(version), language: 'c')
 

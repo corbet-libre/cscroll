@@ -7,23 +7,30 @@
 # (prefix /usr, sysconfdir /etc) in reproducible form. The version and the output directory come from the
 # release run; promotion adds SHA256SUMS.
 set -euo pipefail
+umask 022
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
 : "${CIDR_RELEASE_VERSION:?run by cidr release build}"
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 
-# The release version (cidr reads .ci/package.json plain MAJOR.MINOR.PATCH only) and the meson.build
-# version must agree; a -dev meson version names no release and is refused here as release.sh refuses it.
+# The release version (cidr reads .ci/package.json plain MAJOR.MINOR.PATCH only) is this fork's own
+# series and need not equal the meson.build (upstream) version. The program's --version keeps reporting
+# the upstream version with the upstream commit: UPSTREAM.md names that commit and its date, and the
+# release-version meson option (see meson_options.txt / meson.build) pins the compiled-in string to it,
+# so the bytes depend on neither the branch name nor the build day.
 pkg_version=$(python3 -c 'import json,sys; print(json.load(open(".ci/package.json"))["version"])')
 [ "$pkg_version" = "$CIDR_RELEASE_VERSION" ] || {
   echo ".ci/package.json version $pkg_version is not the release version $CIDR_RELEASE_VERSION" >&2; exit 1; }
 meson_version=$(sed -n "s/^[[:space:]]*version:[[:space:]]*'\([^']*\)'.*/\1/p" meson.build | head -n 1)
 [ -n "$meson_version" ] || { echo "meson.build names no project version" >&2; exit 1; }
-case "$meson_version" in
-  *-dev) echo "meson.build version $meson_version is a development version: no release names it (release.sh refuses -dev); bump meson.build to the plain release version (latest tag: $(git describe --tags --abbrev=0 2>/dev/null || echo none)) and set .ci/package.json to it" >&2; exit 1 ;;
-esac
-[ "$meson_version" = "$pkg_version" ] || {
-  echo ".ci/package.json version $pkg_version and meson.build version $meson_version disagree" >&2; exit 1; }
+upstream_line=$(grep '^Last synchronized upstream commit:' UPSTREAM.md | head -n 1)
+[ -n "$upstream_line" ] || { echo "UPSTREAM.md names no 'Last synchronized upstream commit' line" >&2; exit 1; }
+upstream_commit=$(printf '%s\n' "$upstream_line" | sed -n 's/.*`\([0-9a-f]\{40\}\)`.*/\1/p')
+upstream_date=$(awk '/^Last synchronized upstream commit:/ { found=1; next } found && match($0, /\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/) { print substr($0, RSTART+1, 10); exit }' UPSTREAM.md)
+upstream_line="$upstream_line (date: $upstream_date)"
+[ -n "$upstream_commit" ] && [ -n "$upstream_date" ] || {
+  echo "UPSTREAM.md 'Last synchronized upstream commit' line lost its form (40-hex commit, then date): $upstream_line" >&2; exit 1; }
+release_version_str="$meson_version-${upstream_commit:0:8} ($upstream_date, branch 'master')"
 
 # One pinned nixpkgs revision, the one .ci/run-cached.sh already pins for moon/proto/python3. The
 # libraries of meson.build's dependency() list (and the bundled wlroots' own) from the public cache;
@@ -40,6 +47,7 @@ libs=(
   systemdLibs hwdata lua5_4 readline lcms2
   glib fontconfig freetype harfbuzz libcap
   libxcb xcbutilwm xcbutilerrors xcbutilrenderutil xcbutilimage
+  xwayland
 )
 build_env() { # name, attrs...
   local name=$1; shift
@@ -68,13 +76,33 @@ trap '[ -n "${CSCROLL_KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 stage=$work/stage
 mkdir -p "$stage/usr" "$stage/etc" "$CIDR_RELEASE_DIR"
 
-# Reproducible compile: no build path, no __DATE__ drift beyond the commit's own version string,
-# fixed archive timestamps from the commit time.
+# The Xwayland path compiled into wlroots (XWAYLAND_PATH, read at runtime in
+# subprojects/wlroots/xwayland/server.c) comes from the 'xwayland' pkg-config variable
+# (subprojects/wlroots/xwayland/meson.build: internal_config.set_quoted('XWAYLAND_PATH',
+# xwayland.get_variable('xwayland'))). No meson option of wlroots or of scroll names that path, and
+# -Dc_args=-DXWAYLAND_PATH=... collides with the generated config.h under werror, so the lever is the
+# variable itself: rewrite the pinned xwayland.pc copy to the runtime path /usr/bin/Xwayland and put
+# it first on PKG_CONFIG_PATH before meson setup. No store path is compiled in, and the purge below
+# fails the release on any /nix/store/ string that still reaches a shipped file.
+xwayland_pc=
+for cand in "$lib_path/lib/pkgconfig/xwayland.pc" "$lib_path/share/pkgconfig/xwayland.pc"; do
+  [ -f "$cand" ] && { xwayland_pc=$cand; break; }
+done
+[ -n "$xwayland_pc" ] || { echo "the pinned nixpkgs environment holds no xwayland.pc (looked in $lib_path)" >&2; exit 1; }
+mkdir -p "$work/pkgconfig"
+sed 's|^xwayland=.*|xwayland=/usr/bin/Xwayland|' "$xwayland_pc" > "$work/pkgconfig/xwayland.pc"
+grep -q '^xwayland=/usr/bin/Xwayland$' "$work/pkgconfig/xwayland.pc" || {
+  echo "rewriting the xwayland.path in $xwayland_pc failed" >&2; exit 1; }
+export PKG_CONFIG_PATH="$work/pkgconfig:$PKG_CONFIG_PATH"
+
+# Reproducible compile: no build path, the version string pinned by -Drelease-version above (no
+# git branch, no __DATE__), fixed archive timestamps from the commit time.
 commit_time=$(git log -1 --format=%ct 2>/dev/null || echo 0)
 export SOURCE_DATE_EPOCH=$commit_time
 export ZERO_AR_DATE=1
 meson setup "$work/build" --prefix=/usr --sysconfdir=/etc --force-fallback-for=wlroots \
   -Dwlroots:default_library=static -Dbuildtype=release \
+  -Drelease-version="$release_version_str" \
   -Dc_args="-I$lib_path/include -g0 -ffile-prefix-map=$work=. -ffile-prefix-map=$root=. -Wno-error=date-time -Wno-date-time"
 meson compile -C "$work/build"
 DESTDIR=$stage meson install -C "$work/build"
@@ -82,33 +110,44 @@ DESTDIR=$stage meson install -C "$work/build"
 "$tool_path/bin/strip" "$stage"/usr/bin/* 2>/dev/null || true
 
 # wlroots is linked static: no private .so of ours, nothing outside bin/. The shipped binaries name the
-# public loader at /lib64 and hold no RUNPATH and no /nix/store/ string; any left is a failed release --
-# a build-shell store path left in a binary is a dangling reference Nix does not see (wlroots compiles
-# the Xwayland path in).
+# public loader at /lib64 and hold no RUNPATH and no /nix/store/ string; any left fails the release --
+# a build-shell store path left in a binary is a dangling reference Nix does not see. patchelf first
+# rewrites the interpreter and empties the RUNPATH (an empty --set-rpath also scrubs the dynstr slack
+# that --remove-rpath alone leaves behind), then removes the RUNPATH entry; after that, any remaining
+# /nix/store/ string in any shipped file (for example a compiled-in Xwayland path) fails the release
+# with the file name and the string. Nothing is overwritten or blanked.
 python3 - "$stage" <<'PY'
-import os, pathlib, subprocess, sys
+import pathlib, re, subprocess, sys
 stage = pathlib.Path(sys.argv[1])
 interpreter = "/lib64/ld-linux-x86-64.so.2"
+files = sorted(p for p in stage.rglob("*") if p.is_file())
+for path in files:
+    if path.read_bytes()[:4] != b"\x7fELF":
+        continue
+    subprocess.run(["patchelf", "--set-interpreter", interpreter, "--set-rpath", "", str(path)], check=True)
+    subprocess.run(["patchelf", "--remove-rpath", str(path)], check=True)
 bad = []
-for path in sorted(p for p in stage.rglob("*") if p.is_file()):
+for path in files:
+    rel = path.relative_to(stage)
     data = path.read_bytes()
+    idx = data.find(b"/nix/store/")
+    if idx != -1:
+        start = data.rfind(b"\x00", 0, idx) + 1
+        end = data.find(b"\x00", idx)
+        if end == -1:
+            end = len(data)
+        shown = data[start:end].decode("utf-8", "replace")
+        bad.append(f"{rel}: /nix/store/ string left: {shown}")
     if data[:4] != b"\x7fELF":
         continue
-    subprocess.run(["patchelf", "--set-interpreter", interpreter, "--remove-rpath", str(path)], check=True)
-    # patchelf leaves the old interpreter/RUNPATH strings as dead bytes in slack space; zero any
-    # remaining store path bytes (unreachable after the entries above are rewritten).
-    data = path.read_bytes()
-    if b"/nix/store/" in data:
-        path.write_bytes(data.replace(b"/nix/store/", b"\x00" * 11))
-for path in sorted(p for p in stage.rglob("*") if p.is_file()):
     shown = subprocess.run(["readelf", "-d", "-l", str(path)], capture_output=True, text=True)
     out = shown.stdout + shown.stderr
-    if "RUNPATH" in out or "RPATH" in out:
-        bad.append(f"{path.relative_to(stage)}: RUNPATH left")
+    for line in out.splitlines():
+        m = re.search(r"Library (?:runpath|rpath): \[(.*)\]", line)
+        if m and m.group(1).strip():
+            bad.append(f"{rel}: RUNPATH left: {m.group(1).strip()}")
     if f"Requesting program interpreter: {interpreter}" not in out and "INTERP" in out:
-        bad.append(f"{path.relative_to(stage)}: interpreter is not {interpreter}")
-    if b"/nix/store/" in path.read_bytes():
-        bad.append(f"{path.relative_to(stage)}: /nix/store/ string left")
+        bad.append(f"{rel}: interpreter is not {interpreter}")
 if bad:
     print("\n".join(bad), file=sys.stderr)
     sys.exit(1)
@@ -117,15 +156,19 @@ PY
 if grep -rn --binary-files=without-match "/nix/store/" "$stage" ; then
   echo "/nix/store/ string left in a shipped file" >&2; exit 1; fi
 
-# Reproducible tarball: sorted entries, owner 0:0, mtime from the commit time, zstd.
+# Reproducible tarball: sorted entries, each member once (--no-recursion: the list already names
+# every directory and file), fixed modes from the umask 022 at the top, owner 0:0, mtime from the
+# commit time, zstd.
 tarball="$CIDR_RELEASE_DIR/cscroll-v${CIDR_RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.zst"
-(cd "$stage" && find . -printf '%P\n' | LC_ALL=C sort | tar --sort=name --owner=0 --group=0 --numeric-owner \
+(cd "$stage" && find . -printf '%P\n' | LC_ALL=C sort | tar --sort=name --no-recursion --owner=0 --group=0 --numeric-owner \
   --mtime="@$commit_time" --format=gnu -cf - -T -) | zstd -q -19 -T0 -o "$tarball.tmp"
 mv "$tarball.tmp" "$tarball"
 
 {
   printf 'nixpkgs: %s\n' "$nixpkgs"
   printf 'cscroll: %s\n' "$CIDR_RELEASE_VERSION"
+  printf 'upstream-commit: %s\n' "$upstream_commit"
+  printf 'upstream-date: %s\n' "$upstream_date"
   printf 'meson: %s\n' "$(meson --version)"
   printf 'ninja: %s\n' "$(ninja --version)"
   printf 'patchelf: %s\n' "$(patchelf --version)"
