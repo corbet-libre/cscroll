@@ -15,12 +15,32 @@ commands = [["bash", ".ci/verify.sh"]]
 cache_tools = [["python3", "--version"], ["nix", "--version"], ["moon", "--version"], ["proto", "--version"]]
 
 [render]
-tool_revision = "3bd0c9a089abd341f65f7cabd44cf608e8400b03"
-tool_sha256 = "c1467201662056492c89968ad2c38bcd6eef30e1359466a54bac978cacbca9b3"
+render_schema = 3
+
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
 checks = ["verify"]
 workflow = "ci"
 command = ["bash", ".ci/run-cached.sh"]
-events = ["manual"]
+
+# The release is one glibc tarball for x86_64 Linux (shape A, RD52): meson on the runner with the
+# third-party libraries from the public Nix cache at one pinned nixpkgs revision, wlroots linked
+# static, a purge step that fails the release on any leftover interpreter path, RUNPATH or
+# /nix/store/ string, beside build-env.txt naming that revision; built only when a release is dispatched.
+[checks.release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CIDR_RELEASE_*
+cache = false
+
+# No [runtime] table: the verify job keeps its own .ci/run-cached.sh command (which provisions
+# moon/proto/python3 itself from the pinned nixpkgs), so the job-runtime replacement is not live
+# for this repository yet. The release-build script needs no job tool beyond nix and python3 on
+# PATH: it builds its library environment itself from the same pinned nixpkgs revision.
+
+[surface]
+keep = { ".ci/freebsd/run.sh" = "hand-written FreeBSD build and headless run check, run by .forgejo/workflows/freebsd.yml on the freebsd runner", ".ci/freebsd/minimal.conf" = "config for the FreeBSD headless run check (.ci/freebsd/run.sh)", ".ci/freebsd/desktop.conf" = "config for the FreeBSD headless run check (.ci/freebsd/run.sh)" }
+upstream = [".forgejo/workflows/freebsd.yml"]
+
+[publish]

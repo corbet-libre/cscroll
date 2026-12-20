@@ -1,0 +1,11 @@
+schema = 1
+
+[[program]]
+name = "cscroll"
+kind = "binary"
+version = ".ci/package.json"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "release-build"]
+
+[program.artifacts]
+linux-x86_64 = ["cscroll-v{version}-x86_64-unknown-linux-gnu.tar.zst", "cscroll-v{version}-build-env.txt"]
