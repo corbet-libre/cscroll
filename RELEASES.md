@@ -20,3 +20,8 @@ Shape: one glibc tarball for x86_64 Linux
 purges the interpreter to `/lib64/ld-linux-x86-64.so.2`, removes RUNPATH,
 and fails on any leftover `/nix/store/` string in a shipped file (the
 Xwayland path is set to `/usr/bin/Xwayland` at build time, never blanked).
+
+Consumer requirement (a deployment that takes this release in place of a compositor built from source): the compositor starts X
+applications through the Xwayland program whose path was compiled in, `/usr/bin/Xwayland`. A host that does not provide a program at
+that path (a Nix-managed desktop, for one) must set `WLR_XWAYLAND` to its own Xwayland program when it switches to this release, or
+applications that need X stop starting. The switch change carries this as a line of its own.
