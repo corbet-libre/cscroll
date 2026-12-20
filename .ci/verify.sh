@@ -4,9 +4,10 @@ export RUNNER_TEMP="${RUNNER_TEMP:-$(mktemp -d)}"
 
 # Packaging stays in nixscroll. Override only the runtime source with
 # this exact checkout so every cscroll change runs the real regressions.
+# The runner checkout is shallow: "?shallow=1" lets nix fetch it without a revCount.
 nix build \
   github:julian-corbet/nixscroll-corbet-ch/6c1f986344d6034236e4b1674a41af0081711373#checks.x86_64-linux.runtime-lifetime \
-  --override-input cscroll "git+file://$PWD" \
+  --override-input cscroll "git+file://$PWD?shallow=1" \
   --no-write-lock-file --no-link --print-build-logs
 
 python3 -m unittest discover -s tests -p 'test_swayipc_compat.py' -v
