@@ -39,7 +39,7 @@ nixpkgs=b7c2ada94fe99c15b0dbcf4d11fd7850b957a436
 src=github:NixOS/nixpkgs/$nixpkgs
 # Two buildEnvs: the tools (compiler, meson, ninja, ...) and the libraries. One combined buildEnv
 # over the whole set links nothing ("created 0 symlinks") -- the two split cleanly.
-tools=(meson ninja pkg-config patchelf zstd scdoc stdenv.cc python3)
+tools=(meson ninja pkg-config patchelf zstd scdoc gzip stdenv.cc python3)
 libs=(
   json_c pcre2 wayland wayland-scanner wayland-protocols libxkbcommon
   cairo pango gdk-pixbuf pixman libevdev libinput libdrm
@@ -62,14 +62,26 @@ lib_path=$(build_env cscroll-libs "${libs[@]}")
 [ -x "$tool_path/bin/meson" ] && [ -f "$lib_path/share/pkgconfig/wayland-protocols.pc" ] || {
   echo "the pinned nixpkgs environment is empty ($tool_path, $lib_path)" >&2; exit 1; }
 export PATH="$tool_path/bin:$lib_path/bin:$PATH"
+# scdoc (a native tool, meson.build:120) lives in the tools env, not the libs env:
+# its scdoc.pc is the tools env's share/pkgconfig/scdoc.pc. The libs-only
+# PKG_CONFIG_PATH below therefore cannot see it and, with man-pages=auto, meson
+# silently skipped every man page in v0.1.0. Expose just that one file (via a
+# symlink in the rewritten-pkgconfig dir below) rather than the whole tools
+# env: the tools env also carries python3.pc & friends, and wlroots keys its
+# renderer autodetection off pkg-config probes (render/meson.build: 'auto'
+# tries gles2 then vulkan) -- adding the tools dirs flipped v0.1.1's scroll
+# from (v0.1.0) no-EGL/no-vulkan to a Vulkan build. The renderers are pinned
+# empty below (-Dwlroots:renderers=[]) to v0.1.0's actual set (pixman only:
+# no EGL/GBM/Vulkan NEEDED, no vk* symbols), so the build no longer depends on
+# which host headers happen to be visible. Keep the host path libs-only.
 export PKG_CONFIG_PATH="$lib_path/lib/pkgconfig:$lib_path/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export PKG_CONFIG_SYSTEM_LIBRARY_PATH="$lib_path/lib"
 export NIX_CFLAGS_COMPILE="-I$lib_path/include"
 export LDFLAGS="-L$lib_path/lib"
 export CC="$tool_path/bin/cc"
 export WAYLAND_SCANNER_PATH="$lib_path/bin/wayland-scanner"
-command -v meson >/dev/null && command -v ninja >/dev/null && command -v patchelf >/dev/null && command -v zstd >/dev/null || {
-  echo "meson, ninja, patchelf and zstd must be on PATH (from the pinned nixpkgs environment)" >&2; exit 1; }
+command -v meson >/dev/null && command -v ninja >/dev/null && command -v patchelf >/dev/null && command -v zstd >/dev/null && command -v scdoc >/dev/null && command -v gzip >/dev/null || {
+  echo "meson, ninja, patchelf, zstd, scdoc and gzip must be on PATH (from the pinned nixpkgs environment)" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap '[ -n "${CSCROLL_KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
@@ -93,6 +105,15 @@ mkdir -p "$work/pkgconfig"
 sed 's|^xwayland=.*|xwayland=/usr/bin/Xwayland|' "$xwayland_pc" > "$work/pkgconfig/xwayland.pc"
 grep -q '^xwayland=/usr/bin/Xwayland$' "$work/pkgconfig/xwayland.pc" || {
   echo "rewriting the xwayland.path in $xwayland_pc failed" >&2; exit 1; }
+# scdoc.pc likewise, but only symlinked (never copied into a shipped file, and
+# only this one file -- see the PKG_CONFIG_PATH note above): the native
+# dependency('scdoc', native: true) in meson.build:120 must find it.
+scdoc_pc=
+for cand in "$tool_path/lib/pkgconfig/scdoc.pc" "$tool_path/share/pkgconfig/scdoc.pc"; do
+  [ -f "$cand" ] && { scdoc_pc=$cand; break; }
+done
+[ -n "$scdoc_pc" ] || { echo "the pinned nixpkgs tools env holds no scdoc.pc (looked in $tool_path)" >&2; exit 1; }
+ln -s "$scdoc_pc" "$work/pkgconfig/scdoc.pc"
 export PKG_CONFIG_PATH="$work/pkgconfig:$PKG_CONFIG_PATH"
 
 # Reproducible compile: no build path, the version string pinned by -Drelease-version above (no
@@ -102,10 +123,47 @@ export SOURCE_DATE_EPOCH=$commit_time
 export ZERO_AR_DATE=1
 meson setup "$work/build" --prefix=/usr --sysconfdir=/etc --force-fallback-for=wlroots \
   -Dwlroots:default_library=static -Dbuildtype=release \
+  '-Dwlroots:renderers=[]' \
+  -Dman-pages=enabled \
   -Drelease-version="$release_version_str" \
   -Dc_args="-I$lib_path/include -g0 -ffile-prefix-map=$work=. -ffile-prefix-map=$root=. -Wno-error=date-time -Wno-date-time"
 meson compile -C "$work/build"
 DESTDIR=$stage meson install -C "$work/build"
+
+# Man pages: the expected set comes from this build's own meson targets (the
+# man custom_targets in meson.build), not a second typed list. Every expected
+# page must be staged; each is gzipped reproducibly (-n: no name/timestamp in
+# the header; mtime from SOURCE_DATE_EPOCH, as for the tarball) in place, so
+# the shipped tree holds <page>.gz -- the shape the nix package ships today.
+python3 - "$work/build" "$stage" "$SOURCE_DATE_EPOCH" <<'PY'
+import json, os, pathlib, subprocess, sys
+
+build, stage, epoch = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+targets = json.loads((build / "meson-info/intro-targets.json").read_text())
+expected = []
+for t in targets:
+    for dest in t.get("install_filename") or []:
+        if "/man" in dest and ".scdoc" not in dest:
+            # dest is the absolute install path under the meson prefix (/usr).
+            expected.append(dest)
+if not expected:
+    print("meson declares no man-page targets; -Dman-pages=enabled must not be silent", file=sys.stderr)
+    sys.exit(1)
+for dest in sorted(set(expected)):
+    staged = stage / dest.lstrip("/")
+    if not staged.is_file():
+        print(f"expected man page missing from staged tree: {dest}", file=sys.stderr)
+        sys.exit(1)
+    gz = staged.with_name(staged.name + ".gz")
+    data = staged.read_bytes()
+    # gzip -n (no original name/timestamp) with mtime from SOURCE_DATE_EPOCH.
+    gz.write_bytes(subprocess.run(
+        ["gzip", "-n", "-c"], input=data, capture_output=True, check=True,
+        env={**os.environ, "SOURCE_DATE_EPOCH": epoch},  # the pinned tools env's gzip, not the host's
+    ).stdout)
+    staged.unlink()
+    print(f"man: {dest}.gz ({gz.stat().st_size} bytes)", file=sys.stderr)
+PY
 # Strip before the purge scan below: debug sections carry build paths that are not shipped content.
 "$tool_path/bin/strip" "$stage"/usr/bin/* 2>/dev/null || true
 

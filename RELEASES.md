@@ -8,6 +8,13 @@ reports upstream's version together with the upstream commit it was built
 from, deterministically (see `meson_options.txt` / `meson.build` and
 `UPSTREAM.md`).
 
+## 0.1.1
+
+Same shape as 0.1.0, plus the man pages: the release build now enables
+`man-pages` and fails if any page is missing. The tarball ships
+`usr/share/man/man{1,5,7}/<page>.gz` (including
+`scroll-swayipc-compat.1.gz`) alongside the binaries.
+
 ## 0.1.0
 
 Built from upstream commit
