@@ -14,6 +14,10 @@ kind = "commands"
 commands = [["bash", ".ci/verify.sh"]]
 cache_tools = [["python3", "--version"], ["nix", "--version"], ["moon", "--version"], ["proto", "--version"]]
 
+# The job's persistent environment, set up by ccid (moon and proto always). Two runs of this repository run at the same time.
+[runtime]
+tools = ["python3"]
+
 [render]
 render_schema = 3
 
@@ -22,7 +26,7 @@ scheduler = "forgejo"
 runs_on = "linux"
 checks = ["verify"]
 workflow = "ci"
-command = ["bash", ".ci/run-cached.sh"]
+command = ["ccid:run-declared-checks"]
 
 # The release is one glibc tarball for x86_64 Linux (shape A, RD52): meson on the runner with the
 # third-party libraries from the public Nix cache at one pinned nixpkgs revision, wlroots linked
