@@ -124,6 +124,29 @@ def workspace_of(tree: dict, title: str) -> str | None:
     return found.get("ws")
 
 
+@pytest.mark.parametrize("command", [name for name, step in DIRECTIONS if step > 0])
+def test_fallthrough_never_enters_a_special_workspace(
+    fresh_compositor: ScrollInstance, command: str,
+) -> None:
+    inst = fresh_compositor
+    # A special workspace is in the output's list after the regular ones: a
+    # window moved past the last regular workspace must not vanish into it,
+    # whether it is only declared or already exists.
+    declare_slots(inst, ["1", "2", "special:declared"], "workspace_switch_wrapping no\n")
+    move(inst, "workspace 2")
+    with wayland_client(inst, "Special window"):
+        wait_for_client_map(inst, "Special window")
+        move(inst, "move container to workspace special:notes")
+        move(inst, "workspace 2")
+        with wayland_client(inst, "Regular window"):
+            wait_for_client_map(inst, "Regular window")
+            assert workspace_of(inst.get_tree(), "Regular window") == "2"
+            move(inst, f"move {command}")
+            tree = inst.get_tree()
+            assert workspace_of(tree, "Regular window") == "2"
+            assert workspace_of(tree, "Special window") == "special:notes"
+
+
 def test_move_up_or_to_workspace_prev_hops(scroll_compositor: ScrollInstance) -> None:
     inst = scroll_compositor
     with wayland_client(inst, "HopUp W1"):

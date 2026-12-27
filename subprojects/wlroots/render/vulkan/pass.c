@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <drm_fourcc.h>
+#include <math.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <wlr/util/log.h>
@@ -84,6 +85,7 @@ static void render_pass_destroy(struct wlr_vk_render_pass *pass) {
 	wlr_color_transform_unref(pass->color_transform);
 	wlr_drm_syncobj_timeline_unref(pass->signal_timeline);
 	rect_union_finish(&pass->updated_region);
+	pixman_region32_fini(&pass->commit_region);
 	wl_array_release(&pass->textures);
 	free(pass);
 }
@@ -271,6 +273,12 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 			0, ds_len, ds, 0, NULL);
 
 		const pixman_region32_t *clip = rect_union_evaluate(&pass->updated_region);
+		pixman_region32_t commit;
+		pixman_region32_init(&commit);
+		if (pass->has_commit_region) {
+			pixman_region32_intersect(&commit, clip, &pass->commit_region);
+			clip = &commit;
+		}
 		int clip_rects_len;
 		const pixman_box32_t *clip_rects = pixman_region32_rectangles(
 			clip, &clip_rects_len);
@@ -280,6 +288,7 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 			vkCmdSetScissor(render_cb->vk, 0, 1, &rect);
 			vkCmdDraw(render_cb->vk, 4, 1, 0, 0);
 		}
+		pixman_region32_fini(&commit);
 	}
 
 	vkCmdEndRenderPass(render_cb->vk);
@@ -469,6 +478,7 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO_KHR,
 		.semaphore = renderer->timeline_semaphore,
 		.value = stage_timeline_point,
+		.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR,
 	};
 	VkSubmitInfo2KHR stage_submit = {
 		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2_KHR,
@@ -504,6 +514,7 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO_KHR,
 		.semaphore = renderer->timeline_semaphore,
 		.value = render_timeline_point,
+		.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR,
 	};
 	if (renderer->dev->implicit_sync_interop || pass->signal_timeline != NULL) {
 		if (render_cb->binary_semaphore == VK_NULL_HANDLE) {
@@ -526,6 +537,7 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 		render_signal[render_signal_len++] = (VkSemaphoreSubmitInfoKHR){
 			.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO_KHR,
 			.semaphore = render_cb->binary_semaphore,
+			.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR,
 		};
 	}
 
@@ -569,6 +581,11 @@ static bool render_pass_submit(struct wlr_render_pass *wlr_pass) {
 	return true;
 
 error:
+	if (pass->blur_pyramid != NULL) {
+		for (int i = 0; i < pass->blur_pyramid->levels_len; i++) {
+			pass->blur_pyramid->levels[i].initialized = false;
+		}
+	}
 	free(render_wait);
 	vulkan_reset_command_buffer(stage_cb);
 	vulkan_reset_command_buffer(render_cb);
@@ -844,6 +861,10 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
 		luminance_multiplier = *options->luminance_multiplier;
 	}
 
+	// The filter reads half a pixel of the texture around
+	const double inset_x = fmin(0.5, 0.5 * src_box.width);
+	const double inset_y = fmin(0.5, 0.5 * src_box.height);
+
 	struct wlr_vk_frag_texture_pcr_data frag_pcr_data = {
 		.alpha = alpha,
 		.luminance_multiplier = luminance_multiplier,
@@ -854,6 +875,12 @@ static void render_pass_add_texture(struct wlr_render_pass *wlr_pass,
 		.radius_bottom = options->radius_bottom,
 		.box = {
 			options->dst_box.x, options->dst_box.y, options->dst_box.width, options->dst_box.height,
+		},
+		.tex_box = {
+			(src_box.x + inset_x) / options->texture->width,
+			(src_box.y + inset_y) / options->texture->height,
+			(src_box.x + src_box.width - inset_x) / options->texture->width,
+			(src_box.y + src_box.height - inset_y) / options->texture->height,
 		},
 	};
 	encode_color_matrix(color_matrix, frag_pcr_data.matrix);
@@ -1166,12 +1193,18 @@ static void render_pass_add_shadow(struct wlr_render_pass *wlr_pass,
 	pixman_region32_fini(&clip);
 }
 
+static void render_pass_add_blur(struct wlr_render_pass *wlr_pass,
+		const struct wlr_render_blur_options *options) {
+	vulkan_render_pass_add_blur(get_render_pass(wlr_pass), options);
+}
+
 static const struct wlr_render_pass_impl render_pass_impl = {
 	.submit = render_pass_submit,
 	.add_rect = render_pass_add_rect,
 	.add_texture = render_pass_add_texture,
 	.add_decoration = render_pass_add_decoration,
 	.add_shadow = render_pass_add_shadow,
+	.add_blur = render_pass_add_blur,
 };
 
 
@@ -1423,6 +1456,11 @@ struct wlr_vk_render_pass *vulkan_begin_render_pass(struct wlr_vk_renderer *rend
 	bool using_linear_pathway = inv_eotf == WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR;
 	bool using_srgb_pathway = inv_eotf == WLR_COLOR_TRANSFER_FUNCTION_SRGB &&
 		buffer->srgb.out.framebuffer != VK_NULL_HANDLE;
+	if (options != NULL && options->blur) {
+		// Blur reads the blend image
+		using_linear_pathway = false;
+		using_srgb_pathway = false;
+	}
 	bool using_two_pass_pathway = !using_linear_pathway && !using_srgb_pathway;
 
 	if (using_linear_pathway && !buffer->linear.out.image_view) {
@@ -1486,6 +1524,12 @@ struct wlr_vk_render_pass *vulkan_begin_render_pass(struct wlr_vk_renderer *rend
 	}
 
 	rect_union_init(&pass->updated_region);
+
+	pixman_region32_init(&pass->commit_region);
+	if (options != NULL && options->commit_region != NULL) {
+		pass->has_commit_region = true;
+		pixman_region32_copy(&pass->commit_region, options->commit_region);
+	}
 
 	struct wlr_vk_command_buffer *cb = vulkan_acquire_command_buffer(renderer);
 	if (cb == NULL) {

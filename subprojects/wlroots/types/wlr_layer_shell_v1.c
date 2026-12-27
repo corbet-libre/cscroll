@@ -158,7 +158,9 @@ static void layer_surface_handle_set_anchor(struct wl_client *client,
 		wl_resource_post_error(resource,
 			ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR,
 			"invalid anchor %" PRIu32, anchor);
+		return;
 	}
+
 	struct wlr_layer_surface_v1 *surface =
 		wlr_layer_surface_v1_from_resource(resource);
 
@@ -246,7 +248,7 @@ static void layer_surface_handle_get_popup(struct wl_client *client,
 	struct wlr_xdg_popup *popup =
 		wlr_xdg_popup_from_resource(popup_resource);
 
-	if (!parent) {
+	if (!parent || !popup) {
 		return;
 	}
 	if (popup->parent != NULL) {

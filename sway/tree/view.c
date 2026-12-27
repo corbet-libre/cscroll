@@ -296,16 +296,54 @@ void view_get_constraints(struct sway_view *view, double *min_width,
 	}
 }
 
+// Use this function instead of round() so the integer distance between two
+// coordinates, one positive and one negative is correct in all cases
+// dist(-0.5, 0.5): round(0.5) - round(-0.5) = 2; snap(0.5) - snap(-0.5) = 1
+static double snap(double value) {
+	return floor(value + 0.5);
+}
+
+// Disance between two edges of a box after rounding them
+static int snap_size(double position, double size) {
+	if (size == floor(size)) {
+		return size;
+	}
+	return snap(position + size) - snap(position);
+}
+
+// Returns the view configure size. Positions are in layout coordinates, and
+// sizes in surface units
+static void view_get_configure_size(struct sway_view *view, double lx, double ly,
+		double width, double height, int *configure_width, int *configure_height) {
+	double ox = 0.0, oy = 0.0;
+	struct sway_container *con = view->container;
+	if (con && con->pending.workspace && con->pending.workspace->output) {
+		ox = con->pending.workspace->output->lx;
+		oy = con->pending.workspace->output->ly;
+	}
+	const double units = view_get_surface_units(view);
+	*configure_width = fmax(1, snap_size((lx - ox) * units, width));
+	*configure_height = fmax(1, snap_size((ly - oy) * units, height));
+}
+
+void view_get_configure_box(struct sway_view *view, double lx, double ly,
+		double width, double height, struct wlr_box *box) {
+	view_get_configure_size(view, lx, ly, width, height, &box->width, &box->height);
+	box->x = snap(lx);
+	box->y = snap(ly);
+#if WLR_HAS_XWAYLAND
+	if (view->type == SWAY_VIEW_XWAYLAND) {
+		view_get_xwayland_position(view, lx, ly, box->width, box->height, &box->x, &box->y);
+	}
+#endif
+}
+
 uint32_t view_configure(struct sway_view *view, double lx, double ly, double width,
 		double height) {
 	if (view->impl->configure) {
-		double cx = round(lx);
-		double cy = round(ly);
-		double ex = round(lx + width);
-		double ey = round(ly + height);
-		int w = ex - cx;
-		int h = ey - cy;
-		return view->impl->configure(view, cx, cy, w, h);
+		struct wlr_box box;
+		view_get_configure_box(view, lx, ly, width, height, &box);
+		return view->impl->configure(view, box.x, box.y, box.width, box.height);
 	}
 	return 0;
 }
@@ -377,43 +415,40 @@ void view_position(struct sway_container *view, bool *left, bool *right,
 	if (!workspace) {
 		return;
 	}
-	struct sway_container *parent = view;
-	while (parent->pending.parent != NULL) {
-		parent = parent->pending.parent;
-	}
-	list_t *children = view->pending.parent->pending.children;
-	int pidx = list_find(children, view);
-	if (view->pending.parent->pending.layout == L_HORIZ) {
-		if (pidx == 0) {
-			*left = true;
-		}
-		if (pidx == children->length - 1) {
-			*right = true;
-		}
-	} else if (view->pending.parent->pending.layout == L_VERT) {
-		if (pidx == 0) {
-			*top = true;
-		}
-		if (pidx == children->length - 1) {
-			*bottom = true;
+	// At an edge if it is at that edge of every container above it
+	*left = *right = *top = *bottom = true;
+	for (struct sway_container *con = view; con; con = con->pending.parent) {
+		struct sway_container *parent = con->pending.parent;
+		list_t *siblings = parent ? parent->pending.children : workspace->tiling;
+		enum sway_container_layout layout = parent ? parent->pending.layout :
+			layout_get_type(workspace);
+		int idx = list_find(siblings, con);
+		if (layout == L_HORIZ) {
+			*left = *left && idx == 0;
+			*right = *right && idx == siblings->length - 1;
+		} else if (layout == L_VERT) {
+			*top = *top && idx == 0;
+			*bottom = *bottom && idx == siblings->length - 1;
 		}
 	}
-	int widx = list_find(workspace->tiling, parent);
-	if (parent->pending.layout == L_VERT) {
-		if (widx == 0) {
-			*left = true;
-		}
-		if (widx == workspace->tiling->length - 1) {
-			*right = true;
-		}
-	} else if (parent->pending.layout == L_HORIZ) {
-		if (widx == 0) {
-			*top =  true;
-		}
-		if (widx == workspace->tiling->length - 1) {
-			*bottom = true;
-		}
+}
+
+// The size in layout coordinates of content of `size` surface units when it
+// is rendered (a whole number of output pixels)
+static double view_content_to_layout(struct sway_view *view, double size) {
+	return container_snap_length(view->container, view_surface_to_layout(view, size));
+}
+
+// Returns the biggest content size (in surface units) that, when rendered, fits
+// in `length` (in layout coordinates)
+static double view_fit_content(struct sway_view *view, double length) {
+	// Sizes come from fractions, so they are not exact
+	length += 0.01;
+	double size = ceil(view_layout_to_surface(view, length));
+	while (size > 1.0 && view_content_to_layout(view, size) > length) {
+		--size;
 	}
+	return fmax(size, 1.0);
 }
 
 void view_autoconfigure(struct sway_view *view) {
@@ -433,22 +468,16 @@ void view_autoconfigure(struct sway_view *view) {
 		con->pending.content_y = box ? box->y : output->ly;
 		con->pending.content_width = box ? box->width : output->width;
 		con->pending.content_height = box ? box->height : output->height;
-		if (view_is_content_scaled(view)) {
-			float scale = view_get_content_scale(view);
-			con->pending.content_width /= scale;
-			con->pending.content_height /= scale;
-		}
+		con->pending.content_width = view_layout_to_surface(view, con->pending.content_width);
+		con->pending.content_height = view_layout_to_surface(view, con->pending.content_height);
 		return;
 	} else if (con->pending.fullscreen_mode == FULLSCREEN_GLOBAL) {
 		con->pending.content_x = root->x;
 		con->pending.content_y = root->y;
 		con->pending.content_width = root->width;
 		con->pending.content_height = root->height;
-		if (view_is_content_scaled(view)) {
-			float scale = view_get_content_scale(view);
-			con->pending.content_width /= scale;
-			con->pending.content_height /= scale;
-		}
+		con->pending.content_width = view_layout_to_surface(view, con->pending.content_width);
+		con->pending.content_height = view_layout_to_surface(view, con->pending.content_height);
 		return;
 	}
 
@@ -484,49 +513,33 @@ void view_autoconfigure(struct sway_view *view) {
 		}
 	}
 
-	double x, y, width, height;
-	switch (con->pending.border) {
-	default:
-	case B_CSD:
-	case B_NONE:
-		x = con->pending.x;
-		y = con->pending.y;
-		width = con->pending.width;
-		height = con->pending.height;
-		break;
-	case B_PIXEL:
-		x = con->pending.x + con->pending.border_thickness * con->pending.border_left;
-		y = con->pending.y + con->pending.border_thickness * con->pending.border_top;
-		width = con->pending.width
-			- con->pending.border_thickness * con->pending.border_left
-			- con->pending.border_thickness * con->pending.border_right;
-		height = con->pending.height
-			- con->pending.border_thickness * con->pending.border_top
-			- con->pending.border_thickness * con->pending.border_bottom;
-		break;
-	case B_NORMAL:
-		// Height is: 1px border + 3px pad + title height + 3px pad + 1px border
-		x = con->pending.x + con->pending.border_thickness * con->pending.border_left;
-		width = con->pending.width
-			- con->pending.border_thickness * con->pending.border_left
-			- con->pending.border_thickness * con->pending.border_right;
-		y = con->pending.y + container_titlebar_height()
-			+ con->pending.border_thickness * con->pending.border_top;
-		height = con->pending.height - container_titlebar_height()
-			- con->pending.border_thickness * con->pending.border_top
-			- con->pending.border_thickness * con->pending.border_bottom;
-		break;
+	double border = con->pending.border == B_PIXEL || con->pending.border == B_NORMAL ?
+		con->pending.border_thickness : 0.0;
+	double title_bar = con->pending.border == B_NORMAL ? container_titlebar_height() : 0.0;
+	const bool floating = container_is_floating(con);
+	const double snapped_border = container_snap_length(con, border);
+	const double snapped_title_bar = container_snap_length(con, title_bar);
+	if (!floating) {
+		border = snapped_border;
+		title_bar = snapped_title_bar;
 	}
+	const double width = con->pending.width
+		- border * con->pending.border_left - border * con->pending.border_right;
+	const double height = con->pending.height - title_bar
+		- border * con->pending.border_top - border * con->pending.border_bottom;
 
-	con->pending.content_x = x;
-	con->pending.content_y = y;
-	if (view_is_content_scaled(view)) {
-		float scale = view_get_content_scale(view);
-		width /= scale;
-		height /= scale;
+	con->pending.content_x = con->pending.x + snapped_border * con->pending.border_left;
+	con->pending.content_y = con->pending.y + snapped_title_bar +
+		snapped_border * con->pending.border_top;
+	if (floating) {
+		con->pending.content_width = fmax(1.0, round(view_layout_to_surface(view, width)));
+		con->pending.content_height = fmax(1.0, round(view_layout_to_surface(view, height)));
+	} else {
+		con->pending.content_width = view_fit_content(view, width);
+		con->pending.content_height = view_fit_content(view, height);
+		con->pending.width += view_content_to_layout(view, con->pending.content_width) - width;
+		con->pending.height += view_content_to_layout(view, con->pending.content_height) - height;
 	}
-	con->pending.content_width = fmax(width, 1);
-	con->pending.content_height = fmax(height, 1);
 }
 
 void view_set_activated(struct sway_view *view, bool activated) {
@@ -809,18 +822,14 @@ static void handle_foreign_activate_request(
 	struct sway_view *view = wl_container_of(
 			listener, view, foreign_activate_request);
 	struct wlr_foreign_toplevel_handle_v1_activated_event *event = data;
-	struct sway_seat *seat;
-	wl_list_for_each(seat, &server.input->seats, link) {
-		if (seat->wlr_seat == event->seat) {
-			if (container_is_scratchpad_hidden_or_child(view->container)) {
-				root_scratchpad_show(view->container);
-			}
-			seat_set_focus_container(seat, view->container);
-			seat_consider_warp_to_focus(seat);
-			container_raise_floating(view->container);
-			break;
-		}
+	struct sway_seat *seat = event->seat->data;
+	if (container_is_scratchpad_hidden_or_child(view->container)) {
+		root_scratchpad_show(view->container);
 	}
+
+	seat_set_focus_container(seat, view->container);
+	seat_consider_warp_to_focus(seat);
+	container_raise_floating(view->container);
 	transaction_commit_dirty();
 }
 
@@ -1017,6 +1026,9 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
 
 	struct sway_container *container = view->container;
 	view->container->current.alpha = 0.0f;
+	// We need the tiled border definition in case the user wants natural size fractions
+	view->container->pending.border = config->border;
+	view->container->pending.border_thickness = config->border_thickness;
 	layout_add_view(ws, target_sibling, container);
 	ipc_event_window(view->container, "new");
 
@@ -1040,14 +1052,15 @@ void view_map(struct sway_view *view, struct wlr_surface *wlr_surface,
 	view->container->pending.decoration.shadow_color_g = config->decoration.shadow_color[1];
 	view->container->pending.decoration.shadow_color_b = config->decoration.shadow_color[2];
 	view->container->pending.decoration.shadow_color_a = config->decoration.shadow_color[3];
+	view->container->pending.decoration.blur = config->decoration.blur;
+	view->container->pending.decoration.blur_passes = config->decoration.blur_passes;
+	view->container->pending.decoration.blur_size = config->decoration.blur_size;
 	if (layout_modifiers_get_floating(ws) ||
 			(view->impl->wants_floating && view->impl->wants_floating(view))) {
 		view->container->pending.border = config->floating_border;
 		view->container->pending.border_thickness = config->floating_border_thickness;
 		container_set_floating(view->container, true);
 	} else {
-		view->container->pending.border = config->border;
-		view->container->pending.border_thickness = config->border_thickness;
 		if (view->container->pending.border == B_CSD) {
 			view_set_csd_from_server(view, true);
 		}
@@ -1241,12 +1254,11 @@ void view_center_and_clip_surface(struct sway_view *view) {
 	if (!wl_list_empty(&con->view->content_tree->children)) {
 		struct wlr_box clip = {0};
 		if (clip_to_geometry) {
-			clip = (struct wlr_box){
-				.x = con->view->geometry.x,
-				.y = con->view->geometry.y,
-				.width = round(con->current.content_width),
-				.height = round(con->current.content_height),
-			};
+			clip.x = con->view->geometry.x;
+			clip.y = con->view->geometry.y;
+			view_get_configure_size(view, con->current.content_x, con->current.content_y,
+				con->current.content_width, con->current.content_height,
+				&clip.width, &clip.height);
 		}
 		wlr_scene_subsurface_tree_set_clip(&con->view->content_tree->node, &clip);
 	}
@@ -1465,9 +1477,6 @@ void view_remove_saved_buffer(struct sway_view *view) {
 	view->saved_surface_tree = NULL;
 	wlr_scene_node_set_enabled(&view->content_tree->node, true);
 }
-
-static void view_get_animation_sizes(struct sway_view *view,
-	const struct sway_container_state *state, double *wt, double *ht);
 
 struct sway_saved_buffer {
 	struct wlr_fbox box; // in view's surface coordinates
@@ -1734,6 +1743,20 @@ float view_get_surface_content_scale(struct wlr_surface *surface) {
 	return 1.0f;
 }
 
+// Returns the scale we should use for clients so it is a multiple of 1/120
+// as defined in the fractional scale protocol, otherwise there is a mismatch
+// between the buffer's expected size and the one returned by the client
+static double view_content_scale_for_client(struct sway_view *view) {
+	double oscale = 1.0;
+	if (view->container) {
+		struct sway_workspace *workspace = view->container->pending.workspace;
+		if (workspace && workspace->output) {
+			oscale = workspace->output->wlr_output->scale;
+		}
+	}
+	return round(view->content_scale * oscale * 120.0) / (120.0 * oscale);
+}
+
 float view_get_content_scale(struct sway_view *view) {
 #if WLR_HAS_XWAYLAND
 	if (!config->xwayland_output_scale && view->type == SWAY_VIEW_XWAYLAND) {
@@ -1744,7 +1767,8 @@ float view_get_content_scale(struct sway_view *view) {
 		}
 	}
 #endif
-	return view->content_scale;
+	return view->content_scale > 0.0f ?
+		view_content_scale_for_client(view) : view->content_scale;
 }
 
 void view_reset_content_scale(struct sway_view *view) {
@@ -1759,30 +1783,40 @@ bool view_is_content_scaled(struct sway_view *view) {
 	return view_get_content_scale(view) > 0.0f;
 }
 
-static void container_get_borders(const struct sway_container_state *state,
-		int *border_horiz, int *border_vert) {
-	if (state->border == B_NONE ||
-		state->fullscreen_mode != FULLSCREEN_NONE||
-		state->fullscreen_layout == FULLSCREEN_ENABLED) {
-		*border_horiz = *border_vert = 0;
-		return;
+double view_get_surface_units(struct sway_view *view) {
+#if WLR_HAS_XWAYLAND
+	if (!config->xwayland_output_scale && view->type == SWAY_VIEW_XWAYLAND) {
+		// The same arithmetic as view_get_xwayland_position()
+		const float oscale = view_get_output_scale(view);
+		if (oscale != 1.0f) {
+			return view->content_scale > 0.0f ?
+				(double)oscale / view->content_scale : oscale;
+		}
 	}
-	const int thickness = state->border_thickness;
-	*border_horiz = state->border_left * thickness
-		+ state->border_right * thickness;
-	*border_vert = state->border_bottom * thickness;
-	if (state->border == B_NORMAL) {
-		*border_vert += container_titlebar_height();
-	}
-	*border_vert += state->border_top * thickness;
+#endif
+	return view->content_scale > 0.0f ?
+		1.0 / view_content_scale_for_client(view) : 1.0;
 }
 
-// The view's content size while animated, with the borders in `state`
-static void view_get_animation_sizes(struct sway_view *view,
+double view_layout_to_surface(struct sway_view *view, double length) {
+	return length * view_get_surface_units(view);
+}
+
+double view_surface_to_layout(struct sway_view *view, double length) {
+	return length / view_get_surface_units(view);
+}
+
+static void view_get_borders(struct sway_view *view, const struct sway_container_state *state,
+		double *border_horiz, double *border_vert) {
+	*border_horiz = state->width - view_content_to_layout(view, state->content_width);
+	*border_vert = state->height - view_content_to_layout(view, state->content_height);
+}
+
+void view_get_animation_sizes(struct sway_view *view,
 		const struct sway_container_state *state, double *wt, double *ht) {
 	struct sway_container *con = view->container;
-	int border_horiz, border_vert;
-	container_get_borders(state, &border_horiz, &border_vert);
+	double border_horiz, border_vert;
+	view_get_borders(view, state, &border_horiz, &border_vert);
 	if (con->animation.w.animating || con->animation.h.animating) {
 		*wt = fmax(con->animation.w.value - border_horiz, 0.0);
 		*ht = fmax(con->animation.h.value - border_vert, 0.0);
@@ -1794,23 +1828,27 @@ static void view_get_animation_sizes(struct sway_view *view,
 
 void view_get_animation_scales(struct sway_view *view,
 		double *wscale, double *hscale) {
-	if (view && view->container &&
-		animation_get_config()->style == ANIM_STYLE_SCALE) {
-		struct sway_container *con = view->container;
-		int border_horiz, border_vert;
-		container_get_borders(&con->pending, &border_horiz, &border_vert);
-		double w1 = con->animation.w.target - border_horiz;
-		double h1 = con->animation.h.target - border_vert;
-		double wt = con->animation.w.value - border_horiz;
-		double ht = con->animation.h.value - border_vert;
-		if (w1 > 0.0 && h1 > 0.0) {
-			*wscale = wt > 0.0 ? wt / w1 : 0.0;
-			*hscale = ht > 0.0 ? ht / h1 : 0.0;
-			return;
-		}
-	}
 	*wscale = 1.0;
 	*hscale = 1.0;
+	if (!view || !view->container) {
+		return;
+	}
+	struct sway_container *con = view->container;
+	const bool animating = con->animation.w.animating || con->animation.h.animating;
+	const double scale = layout_transform_container_scale(con, true);
+	if (animating ? animation_get_config()->style != ANIM_STYLE_SCALE : scale == 1.0) {
+		// The content has its size
+		return;
+	}
+	// The content is scaled anyway, so make it fill the inside of its borders
+	double wt, ht;
+	view_get_animation_sizes(view, &con->pending, &wt, &ht);
+	const double w1 = view_surface_to_layout(view, con->pending.content_width);
+	const double h1 = view_surface_to_layout(view, con->pending.content_height);
+	if (w1 > 0.0 && h1 > 0.0) {
+		*wscale = container_snap_length(con, scale * wt) / (scale * w1);
+		*hscale = container_snap_length(con, scale * ht) / (scale * h1);
+	}
 }
 
 static void clip_view(struct sway_view *view) {
@@ -1842,12 +1880,13 @@ static void clip_view(struct sway_view *view) {
 			clip_to_geometry = !view->using_csd;
 		}
 		if (clip_to_geometry) {
+			const struct sway_container_state *state = &view->container->pending;
 			struct wlr_box clip = {
 				.x = view->geometry.x,
 				.y = view->geometry.y,
-				.width = round(view->container->pending.content_width),
-				.height = round(view->container->pending.content_height)
 			};
+			view_get_configure_size(view, state->content_x, state->content_y,
+				state->content_width, state->content_height, &clip.width, &clip.height);
 			wlr_scene_subsurface_tree_set_clip(&view->content_tree->node, &clip);
 		}
 	}
@@ -1946,6 +1985,7 @@ void view_reconfigure(struct sway_view *view) {
 	if (!view) {
 		return;
 	}
+	wlr_scene_node_rescale_position(&view->content_tree->node);
 	wlr_scene_node_for_each_buffer(&view->content_tree->node,
 		view_reconfigure_iterator, NULL);
 

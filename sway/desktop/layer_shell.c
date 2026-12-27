@@ -85,15 +85,13 @@ void arrange_layers(struct sway_output *output) {
 			&usable_area.width, &usable_area.height);
 	const struct wlr_box full_area = usable_area;
 
-	arrange_surface(output, &full_area, &usable_area, output->layers.shell_overlay, true);
-	arrange_surface(output, &full_area, &usable_area, output->layers.shell_top, true);
-	arrange_surface(output, &full_area, &usable_area, output->layers.shell_bottom, true);
-	arrange_surface(output, &full_area, &usable_area, output->layers.shell_background, true);
-
-	arrange_surface(output, &full_area, &usable_area, output->layers.shell_overlay, false);
-	arrange_surface(output, &full_area, &usable_area, output->layers.shell_top, false);
-	arrange_surface(output, &full_area, &usable_area, output->layers.shell_bottom, false);
-	arrange_surface(output, &full_area, &usable_area, output->layers.shell_background, false);
+	struct wlr_scene_tree *trees[OUTPUT_LAYER_SHELL_TREES];
+	output_layer_shell_trees(output, trees);
+	for (int exclusive = 1; exclusive >= 0; --exclusive) {
+		for (int i = 0; i < OUTPUT_LAYER_SHELL_TREES; ++i) {
+			arrange_surface(output, &full_area, &usable_area, trees[i], exclusive);
+		}
+	}
 
 	if (!wlr_box_equal(&usable_area, &output->usable_area)) {
 		sway_log(SWAY_DEBUG, "Usable area changed, rearranging output");
@@ -144,12 +142,12 @@ void arrange_layers(struct sway_output *output) {
 }
 
 static struct wlr_scene_tree *sway_layer_get_scene(struct sway_output *output,
-		enum zwlr_layer_shell_v1_layer type) {
+		enum zwlr_layer_shell_v1_layer type, bool exclusive) {
 	switch (type) {
 	case ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND:
 		return output->layers.shell_background;
 	case ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM:
-		return output->layers.shell_bottom;
+		return exclusive ? output->layers.shell_bottom_exclusive : output->layers.shell_bottom;
 	case ZWLR_LAYER_SHELL_V1_LAYER_TOP:
 		return output->layers.shell_top;
 	case ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY:
@@ -335,10 +333,11 @@ static void handle_surface_commit(struct wl_listener *listener, void *data) {
 
 	struct wlr_layer_surface_v1 *layer_surface = surface->layer_surface;
 	uint32_t committed = layer_surface->current.committed;
-	if (layer_surface->initialized && committed & WLR_LAYER_SURFACE_V1_STATE_LAYER) {
+	if (layer_surface->initialized && committed &
+			(WLR_LAYER_SURFACE_V1_STATE_LAYER | WLR_LAYER_SURFACE_V1_STATE_EXCLUSIVE_ZONE)) {
 		enum zwlr_layer_shell_v1_layer layer_type = layer_surface->current.layer;
-		struct wlr_scene_tree *output_layer = sway_layer_get_scene(
-			surface->output, layer_type);
+		struct wlr_scene_tree *output_layer = sway_layer_get_scene(surface->output,
+			layer_type, layer_surface->current.exclusive_zone > 0);
 		wlr_scene_node_reparent(&surface->scene->tree->node, output_layer);
 	}
 
@@ -357,6 +356,8 @@ static void handle_surface_commit(struct wl_listener *listener, void *data) {
 		}
 		cursor_rebase_all();
 	}
+
+	layer_surface_update_blur(surface);
 }
 
 static void handle_map(struct wl_listener *listener, void *data) {
@@ -383,6 +384,8 @@ static void handle_map(struct wl_listener *listener, void *data) {
 		}
 		arrange_layers(surface->output);
 	}
+
+	layer_surface_update_blur(surface);
 }
 
 static void handle_unmap(struct wl_listener *listener, void *data) {
@@ -395,6 +398,7 @@ static void handle_unmap(struct wl_listener *listener, void *data) {
 		}
 	}
 
+	layer_surface_update_blur(surface);
 	cursor_rebase_all();
 }
 
@@ -571,8 +575,8 @@ void handle_layer_shell_surface(struct wl_listener *listener, void *data) {
 	struct sway_output *output = layer_surface->output->data;
 
 	enum zwlr_layer_shell_v1_layer layer_type = layer_surface->pending.layer;
-	struct wlr_scene_tree *output_layer = sway_layer_get_scene(
-		output, layer_type);
+	struct wlr_scene_tree *output_layer = sway_layer_get_scene(output,
+		layer_type, layer_surface->pending.exclusive_zone > 0);
 	struct wlr_scene_layer_surface_v1 *scene_surface =
 		wlr_scene_layer_surface_v1_create(output_layer, layer_surface);
 	if (!scene_surface) {
@@ -601,6 +605,13 @@ void handle_layer_shell_surface(struct wl_listener *listener, void *data) {
 	surface->output = output;
 	wl_list_insert(&output->layer_surfaces, &surface->link);
 
+	surface->blur = wlr_scene_blur_create(scene_surface->tree, NULL, 0, 0);
+	if (surface->blur) {
+		wlr_scene_node_set_enabled(&surface->blur->node, false);
+		// Below everything else
+		wlr_scene_node_lower_to_bottom(&surface->blur->node);
+	}
+
 	// now that the surface's output is known, we can advertise its scale
 	wlr_fractional_scale_v1_notify_scale(surface->layer_surface->surface,
 		layer_surface->output->scale);
@@ -626,6 +637,58 @@ void destroy_layers(struct sway_output *output) {
 	wl_list_for_each_safe(layer, layer_tmp, &output->layer_surfaces, link) {
 		layer->output = NULL;
 		wlr_layer_surface_v1_destroy(layer->layer_surface);
+	}
+}
+
+struct layer_blur_config *layer_blur_config_find(const char *namespace) {
+	if (!namespace) {
+		return NULL;
+	}
+	for (int i = 0; i < config->layer_blurs->length; ++i) {
+		struct layer_blur_config *layer_blur = config->layer_blurs->items[i];
+		if (strcmp(layer_blur->namespace, namespace) == 0) {
+			return layer_blur;
+		}
+	}
+	return NULL;
+}
+
+void layer_surface_update_blur(struct sway_layer_surface *surface) {
+	if (!surface->blur) {
+		return;
+	}
+
+	struct wlr_layer_surface_v1 *layer_surface = surface->layer_surface;
+	struct layer_blur_config *layer_blur =
+		layer_blur_config_find(layer_surface->namespace);
+	if (!layer_blur || !layer_blur->enabled || !layer_surface->surface->mapped) {
+		wlr_scene_node_set_enabled(&surface->blur->node, false);
+		return;
+	}
+
+	double width = layer_surface->surface->current.width;
+	double height = layer_surface->surface->current.height;
+	if (surface->animation.w.target != 0.0 && surface->animation.h.target != 0.0) {
+		width *= surface->animation.w.value > 0.0 ?
+			surface->animation.w.value / fmax(1.0, surface->animation.w.target) : 0.0;
+		height *= surface->animation.h.value > 0.0 ?
+			surface->animation.h.value / fmax(1.0, surface->animation.h.target) : 0.0;
+	}
+
+	wlr_scene_blur_set_size(surface->blur, width, height);
+	wlr_scene_blur_set_params(surface->blur,
+		layer_blur->passes >= 0 ? layer_blur->passes : config->decoration.blur_passes,
+		layer_blur->size >= 0.0 ? layer_blur->size : config->decoration.blur_size);
+	wlr_scene_node_set_enabled(&surface->blur->node, true);
+}
+
+void layer_surfaces_update_blur(void) {
+	for (int i = 0; i < root->outputs->length; ++i) {
+		struct sway_output *output = root->outputs->items[i];
+		struct sway_layer_surface *surface;
+		wl_list_for_each(surface, &output->layer_surfaces, link) {
+			layer_surface_update_blur(surface);
+		}
 	}
 }
 

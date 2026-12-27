@@ -336,6 +336,16 @@ enum smart_gaps_mode {
 };
 
 /**
+ * Stores the blur configuration of namespace's layer surfaces
+ */
+struct layer_blur_config {
+	char *namespace;
+	bool enabled;
+	int passes;
+	double size;
+};
+
+/**
  * Stores configuration for a workspace, regardless of whether the workspace
  * exists.
  */
@@ -359,6 +369,18 @@ struct virtual_output_config {
 	// Overrides for its workspaces
 	enum sway_container_layout layout_type;
 	struct sway_scroller_modifiers layout_default_modifiers;
+};
+
+// What workspace next/prev do from a special workspace
+enum workspace_special_next_prev {
+	WORKSPACE_SPECIAL_NEXT_PREV_REGULAR, // the regular workspaces below it
+	WORKSPACE_SPECIAL_NEXT_PREV_SPECIAL, // the other special workspaces
+};
+
+// The edge special workspaces slide from
+enum workspace_special_slide {
+	WORKSPACE_SPECIAL_SLIDE_TOP,
+	WORKSPACE_SPECIAL_SLIDE_BOTTOM,
 };
 
 enum pango_markup_config {
@@ -657,6 +679,12 @@ struct sway_config {
 	bool cursor_shake_magnify;
 	double cursor_shake_magnify_sensitivity;
 	bool workspace_next_on_output_create_empty;
+	float workspace_special_dim_color[4];
+	bool workspace_special_close_on_empty;
+	bool workspace_special_hide_on_switch;
+	bool workspace_special_ipc;
+	enum workspace_special_next_prev workspace_special_next_prev;
+	enum workspace_special_slide workspace_special_slide;
 	bool xwayland_output_scale;
 	bool xdg_activation_force;
 	bool scratchpad_minimize;
@@ -686,7 +714,12 @@ struct sway_config {
 		int shadow_blur;
 		int shadow_offset[2];
 		float shadow_color[4];
+		bool blur;
+		int blur_passes;
+		double blur_size;
 	} decoration;
+
+	list_t *layer_blurs; // struct layer_blur_config
 
 	struct sway_lua lua;
 
@@ -857,6 +890,12 @@ void free_bar_binding(struct bar_binding *binding);
 void free_workspace_config(struct workspace_config *wsc);
 
 void free_virtual_output_config(struct virtual_output_config *voc);
+
+/**
+ * Returns the blur configuration of the layer surfaces of `namespace`, or
+ * NULL if there is none.
+ */
+struct layer_blur_config *layer_blur_config_find(const char *namespace);
 
 /**
  * Updates the value of config->font_height based on the metrics for title's

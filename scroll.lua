@@ -310,6 +310,15 @@ function scroll.container_get_opacity(container) end
 function scroll.container_get_sticky(container) end
 
 ---
+--- Returns true if the container is floating on top of the other floating
+--- containers, otherwise false.
+---
+--- @param container integer
+---
+--- @return boolean
+function scroll.container_get_floating_on_top(container) end
+
+---
 --- Returns true if the container is in the scratchpad, otherwise false.
 ---
 --- @param container integer
@@ -460,8 +469,8 @@ function scroll.container_get_parent(container) end
 
 ---
 --- Returns an array with all the children containers of container, if any.
---- Only top level containers have children. Only bottom level containers
---- have views.
+--- Containers that are not views have children, and only containers without
+--- children have views.
 ---
 --- @params container integer
 ---
@@ -469,9 +478,8 @@ function scroll.container_get_parent(container) end
 function scroll.container_get_children(container) end
 
 ---
---- Returns an array with all the views inside container.
---- If a top level container, it will return the views of all its children,
---- if a bottom level container, its only view.
+--- Returns an array with all the views inside container, gathering them from
+--- all its children recursively.
 ---
 --- @param container integer
 ---
@@ -594,6 +602,15 @@ function scroll.workspace_get_height(workspace) end
 ---
 --- @return integer|nil
 function scroll.workspace_get_pin(workspace) end
+
+---
+--- Returns true if the workspace is a special workspace, false if it is not,
+--- or nil if the workspace does not exist.
+---
+--- @param workspace integer
+---
+--- @return boolean|nil
+function scroll.workspace_get_special(workspace) end
 
 ---
 --- Returns the workspace's output ID, or nil if none.

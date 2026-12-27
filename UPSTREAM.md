@@ -12,8 +12,8 @@ git@github.com:dawsers/scroll.git
 The downstream started at scroll `1.12.21`, commit `f80c5820`. The local
 downstream branch is `main`; upstream keeps the name `master`.
 
-Last synchronized upstream commit: `14f1ac948695e8e4587c6078180ce9a12891120b`
-(2026-12-09, the `1.13-dev` line after `1.12.22`). The tree of `main` is that
+Last synchronized upstream commit: `2affd6440e199e6aa66a5b3666c5f086744a3ae2`
+(2026-12-27, the `1.13-dev` line after `1.12.22`). The tree of `main` is that
 upstream tree plus the ledger below, and the message of the last
 `Sync with upstream scroll master` commit names the same upstream commit.
 
@@ -87,7 +87,7 @@ private (its own ref namespace) and removed at the end.
 
 ```sh
 git fetch upstream --tags
-BASE=14f1ac948695e8e4587c6078180ce9a12891120b   # "Last synchronized upstream commit" above
+BASE=2affd6440e199e6aa66a5b3666c5f086744a3ae2   # "Last synchronized upstream commit" above
 git worktree add ../cscroll-sync main && cd ../cscroll-sync
 
 # Preview: the conflicting files of main against upstream, with the recorded base

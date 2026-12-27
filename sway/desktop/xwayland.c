@@ -49,37 +49,23 @@ static bool find_container_by_pid(struct sway_container *con, void *data) {
 static struct sway_view *get_node_coords(struct wlr_xwayland_surface *xsurface, double *dx, double *dy) {
 	double x, y;
 	struct sway_view *view = view_from_wlr_xwayland_surface(xsurface);
-	if (view && view->container) {
+	if (view && view->container && view->type == SWAY_VIEW_XWAYLAND &&
+			view->wlr_xwayland_surface) {
 		struct sway_container *con = view->container;
-		struct sway_workspace *ws = con->pending.workspace;
-		// X11 views are screen position dependent
+		// The surface has a position relative to the X11 window of the view,
+		// which may not be where the view is on screen, see
+		// view_get_xwayland_position()
 		struct sway_layout_transform transform;
 		layout_transform_container_get(con, false, &transform);
 		double scale = transform.scale;
 		if (view_is_content_scaled(view)) {
-			float content_scale = view_get_content_scale(view);
-			scale = scale > 0.0 ? scale * content_scale : content_scale;
+			scale *= view_get_content_scale(view);
 		}
-		double xsurf_x, xsurf_y;
-		if (!config->xwayland_output_scale && ws->output) {
-			struct wlr_output_layout_output *layout_o = wlr_output_layout_get(root->output_layout, ws->output->wlr_output);
-			const double wlr_scale = layout_o->output->scale;
-			xsurf_x = round(layout_o->x + (xsurface->x - layout_o->p_x) / wlr_scale);
-			xsurf_y = round(layout_o->y + (xsurface->y - layout_o->p_y) / wlr_scale);
-			scale = scale > 0.0 ? scale * wlr_scale : wlr_scale;
-		} else {
-			xsurf_x = xsurface->x;
-			xsurf_y = xsurface->y;
-		}
-		if (scale > 0.0) {
-			double cx = con->pending.content_x, cy = con->pending.content_y;
-			layout_transform_point(&transform, &cx, &cy);
-			x = cx + (xsurf_x - cx) * scale;
-			y = cy + (xsurf_y - cy) * scale;
-		} else {
-			x = xsurf_x;
-			y = xsurf_y;
-		}
+		x = con->pending.content_x;
+		y = con->pending.content_y;
+		layout_transform_point(&transform, &x, &y);
+		x += (xsurface->x - view->wlr_xwayland_surface->x) * scale;
+		y += (xsurface->y - view->wlr_xwayland_surface->y) * scale;
 	} else {
 		double xsurf_x = xsurface->x;
 		double xsurf_y = xsurface->y;
@@ -89,8 +75,8 @@ static struct sway_view *get_node_coords(struct wlr_xwayland_surface *xsurface, 
 			if (output) {
 				struct wlr_output_layout_output *layout_o = wlr_output_layout_get(root->output_layout, output);
 				const double wlr_scale = layout_o->output->scale;
-				xsurf_x = round(layout_o->x + (xsurface->x - layout_o->p_x) / wlr_scale);
-				xsurf_y = round(layout_o->y + (xsurface->y - layout_o->p_y) / wlr_scale);
+				xsurf_x = layout_o->x + (xsurface->x - layout_o->p_x) / wlr_scale;
+				xsurf_y = layout_o->y + (xsurface->y - layout_o->p_y) / wlr_scale;
 			}
 		}
 		x = xsurf_x;
@@ -142,8 +128,7 @@ static void unmanaged_handle_map(struct wl_listener *listener, void *data) {
 		wlr_scene_node_info_set_workspace(&surface->surface_scene->buffer->node,
 			layout_overview_workspaces_enabled() ? workspace : NULL);
 
-		wlr_scene_node_set_position(&surface->surface_scene->buffer->node,
-			round(x), round(y));
+		wlr_scene_node_set_position(&surface->surface_scene->buffer->node, x, y);
 
 		wl_signal_add(&xsurface->events.set_geometry, &surface->set_geometry);
 		surface->set_geometry.notify = unmanaged_handle_set_geometry;
@@ -343,12 +328,23 @@ static uint32_t get_int_prop(struct sway_view *view, enum sway_view_prop prop) {
 }
 
 void view_get_xwayland_position(struct sway_view *view, double lx, double ly,
-		int *x, int *y) {
+		int width, int height, int *x, int *y) {
 	// X11 clients are screen position dependent
 	if (view->container) {
 		struct sway_layout_transform transform;
 		layout_transform_container_get(view->container, false, &transform);
 		layout_transform_point(&transform, &lx, &ly);
+		if (transform.scale < 1.0) {
+			// The X11 window doesn't scale with the workspace, so it can end
+			// outside of the X11 screen even if all of it is visible. The X
+			// server keeps the pointer in the screen, and that part of the
+			// window wouldn't get any input. Keep the window in its output.
+			struct sway_output *output = view->container->pending.workspace->output;
+			const double oscale = config->xwayland_output_scale ?
+				1.0 : output->wlr_output->scale;
+			lx = fmax(output->lx, fmin(lx, output->lx + output->width - width / oscale));
+			ly = fmax(output->ly, fmin(ly, output->ly + output->height - height / oscale));
+		}
 	}
 	if (!config->xwayland_output_scale) {
 		if (view->container && view->container->pending.workspace) {
@@ -363,8 +359,8 @@ void view_get_xwayland_position(struct sway_view *view, double lx, double ly,
 	// X11 positions are 16 bit. Limit infinite canvas coordinates for X11 views
 	lx = fmax(INT16_MIN, fmin(INT16_MAX, lx));
 	ly = fmax(INT16_MIN, fmin(INT16_MAX, ly));
-	*x = round(lx);
-	*y = round(ly);
+	*x = floor(lx + 0.5);
+	*y = floor(ly + 0.5);
 }
 
 static uint32_t configure(struct sway_view *view, double lx, double ly, int width,
@@ -381,9 +377,8 @@ static uint32_t configure(struct sway_view *view, double lx, double ly, int widt
 		return 0;
 	}
 
-	int x, y;
-	view_get_xwayland_position(view, lx, ly, &x, &y);
-	wlr_xwayland_surface_configure(xsurface, x, y, width, height);
+	// The positions are already corrected by view_get_configure_box()
+	wlr_xwayland_surface_configure(xsurface, lx, ly, width, height);
 
 	// xwayland doesn't give us a serial for the configure
 	return 0;
@@ -425,7 +420,7 @@ static bool wants_floating(struct sway_view *view) {
 	struct wlr_xwayland_surface *surface = view->wlr_xwayland_surface;
 	struct sway_xwayland *xwayland = &server.xwayland;
 
-	if (surface->modal) {
+	if (surface->modal || surface->parent) {
 		return true;
 	}
 
@@ -808,7 +803,8 @@ static void handle_request_resize(struct wl_listener *listener, void *data) {
 	if (xsurface->surface == NULL || !xsurface->surface->mapped) {
 		return;
 	}
-	if (!container_is_floating(view->container)) {
+	if (!container_is_floating(view->container) ||
+			view->container->pending.fullscreen_mode) {
 		return;
 	}
 	struct wlr_xwayland_resize_event *e = data;

@@ -195,6 +195,14 @@ void free_config(struct sway_config *config) {
 	list_free_items_and_destroy(config->jump_labels_keys);
 	list_free_items_and_destroy(config->jump_labels_keys_text);
 	list_free(config->no_focus);
+	if (config->layer_blurs) {
+		for (int i = 0; i < config->layer_blurs->length; ++i) {
+			struct layer_blur_config *layer_blur = config->layer_blurs->items[i];
+			free(layer_blur->namespace);
+			free(layer_blur);
+		}
+		list_free(config->layer_blurs);
+	}
 	list_free(config->active_bar_modifiers);
 	list_free_items_and_destroy(config->config_chain);
 	animation_config_destroy(config->animations);
@@ -252,6 +260,7 @@ static void config_defaults(struct sway_config *config) {
 	if (!(config->animations = animation_config_create())) goto cleanup;
 	if (!(config->criteria = create_list())) goto cleanup;
 	if (!(config->no_focus = create_list())) goto cleanup;
+	if (!(config->layer_blurs = create_list())) goto cleanup;
 	if (!(config->seat_configs = create_list())) goto cleanup;
 	if (!(config->output_configs = create_list())) goto cleanup;
 
@@ -299,6 +308,12 @@ static void config_defaults(struct sway_config *config) {
 	config->cursor_shake_magnify = false;
 	config->cursor_shake_magnify_sensitivity = 0.5;
 	config->workspace_next_on_output_create_empty = true;
+	color_to_rgba(config->workspace_special_dim_color, 0x00000080);
+	config->workspace_special_close_on_empty = true;
+	config->workspace_special_hide_on_switch = false;
+	config->workspace_special_ipc = false;
+	config->workspace_special_next_prev = WORKSPACE_SPECIAL_NEXT_PREV_REGULAR;
+	config->workspace_special_slide = WORKSPACE_SPECIAL_SLIDE_TOP;
 	config->xwayland_output_scale = true;
 	config->xdg_activation_force = false;
 	config->scratchpad_minimize = false;
@@ -423,6 +438,9 @@ static void config_defaults(struct sway_config *config) {
 	config->decoration.shadow_color[1] = 0.0f;
 	config->decoration.shadow_color[2] = 0.0f;
 	config->decoration.shadow_color[3] = 0.4375f;
+	config->decoration.blur = false;
+	config->decoration.blur_passes = 3;
+	config->decoration.blur_size = 2.0;
 	config->hide_edge_borders = E_NONE;
 	config->hide_edge_borders_smart = ESMART_OFF;
 	config->hide_lone_tab = false;

@@ -13,10 +13,6 @@ static bool scene_fullscreen_global_enabled() {
 	return root->fullscreen_global;	
 }
 
-static bool scene_overview_workspaces_enabled() {
-	return layout_overview_workspaces_enabled();
-}
-
 // We optimize scene graph traversal using data gathered from the nodes above
 // the current one. This is used to skip whole trees and avoid having to recurse
 // upwards to gather data for the current node
@@ -66,7 +62,11 @@ static bool scene_node_at_tree(struct wlr_scene_tree *tree,
 
 static bool scene_node_at(struct wlr_scene_node *node, double lx, double ly,
 		struct wlr_scene_node_at_data *data) {
-	if (node->type == WLR_SCENE_NODE_SHADOW) {
+	if (node->type == WLR_SCENE_NODE_SHADOW || node->type == WLR_SCENE_NODE_BLUR) {
+		return false;
+	}
+	struct sway_workspace *special = scene_descriptor_try_get(node, SWAY_SCENE_DESC_SPECIAL_DIM);
+	if (special && !special->current.special_vo) {
 		return false;
 	}
 	const struct sway_scene_node_at_query *query = data->data;
@@ -129,8 +129,10 @@ static bool scene_node_at(struct wlr_scene_node *node, double lx, double ly,
 			if (scale <= 0.0) {
 				scale = 1.0;
 			}
-			const double cx = rx / scale + con->pending.x - con->pending.content_x;
-			const double cy = ry / scale + con->pending.y - con->pending.content_y;
+			const double cx = rx / scale +
+				view_layout_to_surface(view, con->pending.x - con->pending.content_x);
+			const double cy = ry / scale +
+				view_layout_to_surface(view, con->pending.y - con->pending.content_y);
 			// Check if the cursor is inside the decoration frame, and if it is,
 			// let the cursor pass through to select the view's buffer.
 			// We use MARGIN to reduce the pass-through area, or the cursor
@@ -138,9 +140,10 @@ static bool scene_node_at(struct wlr_scene_node *node, double lx, double ly,
 			// same size, ending up in another view below the current one.
 			// This manifests as a change of focus when hovering over the title
 			// bar of a floating container that has another one below.
-			const double MARGIN = 1.0;
-			if (cx > MARGIN && cx < con->pending.content_width - MARGIN &&
-				cy > MARGIN && cy < con->pending.content_height - MARGIN) {
+			// But a confined pointer needs the full surface.
+			const double MARGIN = view->surface == query->constraint_surface ? 0.0 : 1.0;
+			if (cx >= MARGIN && cx < con->pending.content_width - MARGIN &&
+				cy >= MARGIN && cy < con->pending.content_height - MARGIN) {
 				return false;
 			}
 		}
@@ -152,30 +155,11 @@ static bool scene_node_at(struct wlr_scene_node *node, double lx, double ly,
 	return true;
 }
 
-static void *scene_node_get_workspace(struct wlr_scene_node *node) {
-	struct wlr_scene_tree *tree;
-	if (node->type == WLR_SCENE_NODE_TREE) {
-		tree = wlr_scene_tree_from_node(node);
-	} else {
-		void *workspace =wlr_scene_node_info_get_workspace(node);
-		if (workspace != NULL) {
-			return workspace;
-		}
-		tree = node->parent;
+static bool scene_workspace_data(void *node_workspace, struct wlr_scene_workspace_data *data) {
+	if (!layout_overview_workspaces_enabled()) {
+		return false;
 	}
-
-	while (tree != NULL) {
-		void *workspace =wlr_scene_node_info_get_workspace(&tree->node);
-		if (workspace != NULL) {
-			return workspace;
-		}
-		tree = tree->node.parent;
-	}
-	return NULL;
-}
-
-static bool scene_workspace_data(struct wlr_scene_node *node, struct wlr_scene_workspace_data *data) {
-	struct sway_workspace *workspace = scene_node_get_workspace(node);
+	struct sway_workspace *workspace = node_workspace;
 	if (workspace) {
 		data->x = workspace->jump.x;
 		data->y = workspace->jump.y;
@@ -185,6 +169,8 @@ static bool scene_workspace_data(struct wlr_scene_node *node, struct wlr_scene_w
 		struct wlr_box *area = workspace_get_output_area(workspace);
 		data->wx = area ? area->x - workspace->output->lx : 0;
 		data->wy = area ? area->y - workspace->output->ly : 0;
+		data->ox = workspace->output ? workspace->output->lx : 0;
+		data->oy = workspace->output ? workspace->output->ly : 0;
 		if (!virtual_output_is_visible(workspace->virtual_output)) {
 			data->width = data->height = 0;
 		}
@@ -302,7 +288,6 @@ static bool output_needs_frame(struct wlr_output *output) {
 
 const struct wlr_scene_callbacks scroll_scene_cbs = {
 	.fullscreen_global_enabled = scene_fullscreen_global_enabled,
-	.overview_workspaces_enabled = scene_overview_workspaces_enabled,
 	.node_at_tree = scene_node_at_tree,
 	.node_at = scene_node_at,
 	.workspace_data = scene_workspace_data,

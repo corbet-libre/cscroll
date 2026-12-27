@@ -34,6 +34,7 @@ static void popup_handle_new_popup(struct wl_listener *listener, void *data) {
 static void popup_handle_destroy(struct wl_listener *listener, void *data) {
 	struct sway_xdg_popup *popup = wl_container_of(listener, popup, destroy);
 
+	popup->wlr_xdg_popup->base->data = NULL;
 	wl_list_remove(&popup->new_popup.link);
 	wl_list_remove(&popup->destroy.link);
 	wl_list_remove(&popup->surface_commit.link);
@@ -65,8 +66,8 @@ static void popup_unconstrain(struct sway_xdg_popup *popup) {
 	double content_y = view->container->pending.content_y;
 	layout_transform_point(&transform, &content_x, &content_y);
 	struct wlr_box output_toplevel_sx_box = {
-		.x = (workspace->x - content_x + view->geometry.x) / scale,
-		.y = (workspace->y - content_y + view->geometry.y) / scale,
+		.x = (workspace->x - content_x) / scale + view->geometry.x,
+		.y = (workspace->y - content_y) / scale + view->geometry.y,
 		.width = workspace->width / scale,
 		.height = workspace->height / scale,
 	};
@@ -505,7 +506,8 @@ static void handle_request_resize(struct wl_listener *listener, void *data) {
 	struct sway_xdg_shell_view *xdg_shell_view =
 		wl_container_of(listener, xdg_shell_view, request_resize);
 	struct sway_view *view = &xdg_shell_view->view;
-	if (!container_is_floating(view->container)) {
+	if (!container_is_floating(view->container) ||
+			view->container->pending.fullscreen_mode) {
 		return;
 	}
 	struct wlr_xdg_toplevel_resize_event *e = data;
@@ -615,6 +617,7 @@ static void handle_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&xdg_shell_view->map.link);
 	wl_list_remove(&xdg_shell_view->unmap.link);
 	wl_list_remove(&xdg_shell_view->commit.link);
+	view->wlr_xdg_toplevel->base->data = NULL;
 	view->wlr_xdg_toplevel = NULL;
 	if (view->xdg_decoration) {
 		view->xdg_decoration->view = NULL;

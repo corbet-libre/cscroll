@@ -58,9 +58,11 @@ struct sway_node *node_at_coords(
 	}
 
 	struct sway_output *output = output_for_coords(lx, ly);
+	struct wlr_pointer_constraint_v1 *constraint = seat->cursor->active_constraint;
 	struct sway_scene_node_at_query query = {
 		.workspace = workspace,
 		.wlr_output = output ? output->wlr_output : NULL,
+		.constraint_surface = constraint ? constraint->surface : NULL,
 	};
 
 	struct wlr_scene_node *scene_node = wlr_scene_node_at(&root->layer_tree->node,
@@ -319,13 +321,32 @@ void cursor_unhide(struct sway_cursor *cursor) {
 	wl_event_source_timer_update(cursor->hide_source, cursor_get_timeout(cursor));
 }
 
+// Surface pixels per screen pixel, to convert pointer motion to the
+// coordinates of the surface, the same way scene_node_at() does
+static double screen_to_surface_scale(struct wlr_surface *surface) {
+	struct sway_view *view = surface ? view_from_wlr_surface(surface) : NULL;
+	double scale = view ? view_get_total_scale(view) :
+		view_get_surface_content_scale(surface);
+	if (scale <= 0.0) {
+		scale = 1.0;
+	}
+	if (view && view->container) {
+		scale *= layout_overview_workspaces_scale(view->container->pending.workspace);
+	}
+	return 1.0 / scale;
+}
+
 void pointer_motion(struct sway_cursor *cursor, uint32_t time_msec,
 		struct wlr_input_device *device, double dx, double dy,
 		double dx_unaccel, double dy_unaccel) {
+	// Relative motion is in surface coordinates, like wl_pointer.motion
+	const double relative_scale = screen_to_surface_scale(
+		cursor->seat->wlr_seat->pointer_state.focused_surface);
 	wlr_relative_pointer_manager_v1_send_relative_motion(
 		server.relative_pointer_manager,
 		cursor->seat->wlr_seat, (uint64_t)time_msec * 1000,
-		dx, dy, dx_unaccel, dy_unaccel);
+		relative_scale * dx, relative_scale * dy,
+		relative_scale * dx_unaccel, relative_scale * dy_unaccel);
 
 	// Only apply pointer constraints to real pointer input.
 	if (cursor->active_constraint && device->type == WLR_INPUT_DEVICE_POINTER) {
@@ -338,14 +359,24 @@ void pointer_motion(struct sway_cursor *cursor, uint32_t time_msec,
 			return;
 		}
 
+		const double scale = screen_to_surface_scale(surface);
 		double sx_confined, sy_confined;
-		if (!wlr_region_confine(&cursor->confine, sx, sy, sx + dx, sy + dy,
-				&sx_confined, &sy_confined)) {
+		if (!wlr_region_confine(&cursor->confine, sx, sy,
+				sx + scale * dx, sy + scale * dy, &sx_confined, &sy_confined)) {
 			return;
 		}
+		// Rounding can decide the position is just outside of the surface,
+		// add EPSILON to move it inside
+		const double EPSILON = 1e-6;
+		if (sx_confined == floor(sx_confined)) {
+			sx_confined += EPSILON;
+		}
+		if (sy_confined == floor(sy_confined)) {
+			sy_confined += EPSILON;
+		}
 
-		dx = sx_confined - sx;
-		dy = sy_confined - sy;
+		dx = (sx_confined - sx) / scale;
+		dy = (sy_confined - sy) / scale;
 	}
 
 	wlr_cursor_move(cursor->cursor, device, dx, dy);
@@ -850,16 +881,16 @@ static void view_screen_to_surface(struct sway_view *view, double *x, double *y)
 	struct sway_layout_transform transform;
 	layout_transform_container_get(con, false, &transform);
 	layout_transform_point_inv(&transform, x, y);
-	*x += view->geometry.x - con->pending.content_x;
-	*y += view->geometry.y - con->pending.content_y;
+	*x = view->geometry.x + view_layout_to_surface(view, *x - con->pending.content_x);
+	*y = view->geometry.y + view_layout_to_surface(view, *y - con->pending.content_y);
 }
 
 static void view_surface_to_screen(struct sway_view *view, double *x, double *y) {
 	struct sway_container *con = view->container;
 	struct sway_layout_transform transform;
 	layout_transform_container_get(con, false, &transform);
-	*x += con->pending.content_x - view->geometry.x;
-	*y += con->pending.content_y - view->geometry.y;
+	*x = con->pending.content_x + view_surface_to_layout(view, *x - view->geometry.x);
+	*y = con->pending.content_y + view_surface_to_layout(view, *y - view->geometry.y);
 	layout_transform_point(&transform, x, y);
 	layout_overview_workspaces_global_to_screen(con->pending.workspace, x, y);
 }

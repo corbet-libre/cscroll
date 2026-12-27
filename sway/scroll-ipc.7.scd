@@ -99,6 +99,9 @@ supported. *For all replies, any properties not listed are subject to removal.*
 |- 124
 :  LUA_EVAL
 :  Evaluate a buffer containing LUA code
+|- 125
+:  GET_LAYER_SURFACES
+:  Get the list of current layer surfaces
 
 ## 0. RUN_COMMAND
 
@@ -160,7 +163,14 @@ has the following properties:
 |- output
 :  string
 :  The name of the output that the workspace is on
+|- special
+:  boolean
+:  Whether it is a special workspace. A special workspace and the one below it
+   are both visible
 
+Special workspaces are only in the reply if *workspace_special_ipc* is _yes_
+(see *scroll*(5)). Otherwise, while a special workspace has focus, the
+workspace below it is the one reported as _focused_.
 
 *Example Reply:*
 ```
@@ -247,7 +257,11 @@ following properties:
    _180_, _270_, _flipped-90_, _flipped-180_, or _flipped-270_
 |- current_workspace
 :  string
-:  The workspace currently visible on the output or _null_ for disabled outputs
+:  The workspace currently visible on the output or _null_ for disabled outputs.
+   If there is a special workspace open, it is the workspace below
+|- special_workspace
+:  string
+:  The special workspace on top of _current_workspace_, or _null_
 |- modes
 :  array
 :  An array of supported mode objects. Each object contains _width_, _height_,
@@ -375,6 +389,9 @@ node and will have the following properties:
 |- sticky
 :  boolean
 :  Whether the node is sticky (shows on all workspaces)
+|- floating_on_top
+:  boolean
+:  Whether the node stays on top of regular floating windows when it is floating
 |- marks
 :  array
 :  List of marks assigned to the node
@@ -394,6 +411,9 @@ node and will have the following properties:
 :  string
 :  (Only workspaces) A string representation of the layout of the workspace
    that can be used as an aid in submitting reproduction steps for bug reports
+|- special
+:  boolean
+:  (Only workspaces) Whether it is a special workspace
 |- fullscreen_mode
 :  integer
 :  (Only containers and windows) The fullscreen mode of the node. 0 means none, 1 means
@@ -1210,7 +1230,8 @@ following properties will be included for devices that support them:
 :  Whether tap to click is enabled. It can be _enabled_ or _disabled_
 |- tap_button_map
 :  string
-:  The finger to button mapping in use for tapping. It can be _lmr_ or _lrm_
+:  The finger to button mapping in use for tapping. It can be _lmr_, _lrm_, or
+   _lrn_
 |- three_finger_drag
 :  string
 :  Whether three-finger-drag is enabled. It can be _three_finger_, _four_finger_ or _disabled_
@@ -1506,6 +1527,9 @@ An object called "scroller", containing the following properties:
 |- workspace
 :  string
 :  The name of the workspace
+|- special
+:  boolean
+:  Is it a special workspace?
 |- overview
 :  boolean
 :  Overview is toggled?
@@ -1942,6 +1966,99 @@ LUA code: print("Hello!")
 }
 ```
 
+## 125. GET_LAYER_SURFACES
+
+*MESSAGE*++
+Retrieve the list of layer surfaces (panels, wallpapers, launchers,
+notifications...) created by clients using the wlr-layer-shell protocol
+
+*REPLY*++
+An array of objects corresponding to each layer surface, grouped by output and
+in the order they were created. Each object has the following properties:
+
+[- *PROPERTY*
+:- *DATA TYPE*
+:- *DESCRIPTION*
+|- id
+:  integer
+:  The internal unique ID for this layer surface
+|- namespace
+:  string
+:  The namespace the client gave to the layer surface
+|- pid
+:  integer
+:  The PID of the client that owns the layer surface
+|- output
+:  string
+:  The name of the output the layer surface is on
+|- layer
+:  string
+:  The layer the layer surface is on: _background_, _bottom_, _top_ or
+   _overlay_
+|- mapped
+:  boolean
+:  Whether the layer surface is mapped (has content to show)
+|- focused
+:  boolean
+:  Whether the layer surface has the keyboard focus
+|- keyboard_interactivity
+:  string
+:  The keyboard interactivity the client requested: _none_, _exclusive_ or
+   _on\_demand_
+|- anchor
+:  array
+:  The output edges the layer surface is anchored to: any of _top_, _bottom_,
+   _left_ and _right_
+|- exclusive_zone
+:  integer
+:  The exclusive zone the client requested. A positive value is the space
+   reserved at the anchored edge, _0_ means the layer surface moves to avoid
+   the exclusive zones of others, and _-1_ means it extends under them
+|- margin
+:  object
+:  The margins the client requested, with the properties _top_, _right_,
+   _bottom_ and _left_
+|- rect
+:  object
+:  The absolute geometry of the layer surface. The size is the one last
+   acknowledged by the client, so it is _0_ until the layer surface is
+   configured
+
+
+*Example Reply:*
+```
+[
+	{
+		"id": 6,
+		"namespace": "waybar",
+		"pid": 1520,
+		"output": "DP-1",
+		"layer": "top",
+		"mapped": true,
+		"focused": false,
+		"keyboard_interactivity": "none",
+		"anchor": [
+			"top",
+			"left",
+			"right"
+		],
+		"exclusive_zone": 30,
+		"margin": {
+			"top": 0,
+			"right": 0,
+			"bottom": 0,
+			"left": 0
+		},
+		"rect": {
+			"x": 0,
+			"y": 0,
+			"width": 1920,
+			"height": 30
+		}
+	}
+]
+```
+
 # EVENTS
 
 Events are a way for clients to get notified of changes to scroll. A client can
@@ -2037,6 +2154,10 @@ The following change types are currently available:
 |- reload
 :  The configuration file has been reloaded
 
+There are no events for special workspaces unless *workspace_special_ipc* is
+_yes_ (see *scroll*(5)). Showing or hiding a special workspace is not a change
+of focus for the workspace below it, and switching workspaces while a special
+workspace stays on top is a change of focus for the workspace below it.
 
 *Example Event:*
 ```

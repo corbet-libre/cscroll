@@ -35,6 +35,13 @@ static void data_device_set_selection(struct wl_client *client,
 		source = client_data_source_from_resource(source_resource);
 	}
 
+	if (source && source->source.actions >= 0) {
+		wl_resource_post_error(source->resource,
+			WL_DATA_SOURCE_ERROR_INVALID_SOURCE,
+			"cannot set drag-and-drop source as selection");
+		return;
+	}
+
 	if (source != NULL) {
 		source->finalized = true;
 	}
@@ -66,7 +73,7 @@ static void data_device_start_drag(struct wl_client *client,
 	if (icon_resource) {
 		icon = wlr_surface_from_resource(icon_resource);
 		if (!wlr_surface_set_role(icon, &drag_icon_surface_role,
-				icon_resource, WL_DATA_DEVICE_ERROR_ROLE)) {
+				device_resource, WL_DATA_DEVICE_ERROR_ROLE)) {
 			return;
 		}
 	}

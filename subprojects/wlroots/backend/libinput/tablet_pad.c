@@ -11,6 +11,7 @@ const struct wlr_tablet_pad_impl libinput_tablet_pad_impl = {
 };
 
 static void group_destroy(struct wlr_tablet_pad_group *group) {
+	wl_list_remove(&group->link);
 	free(group->buttons);
 	free(group->strips);
 	free(group->rings);
@@ -27,12 +28,14 @@ static void add_pad_group_from_libinput(struct wlr_tablet_pad *pad,
 		return;
 	}
 
+	wl_list_init(&group->link);
+
 	for (size_t i = 0; i < pad->ring_count; ++i) {
 		if (libinput_tablet_pad_mode_group_has_ring(li_group, i)) {
 			++group->ring_count;
 		}
 	}
-	group->rings = calloc(group->ring_count, sizeof(unsigned int));
+	group->rings = calloc(group->ring_count, sizeof(group->rings[0]));
 	if (group->rings == NULL) {
 		goto group_fail;
 	}
@@ -49,7 +52,7 @@ static void add_pad_group_from_libinput(struct wlr_tablet_pad *pad,
 			++group->strip_count;
 		}
 	}
-	group->strips = calloc(group->strip_count, sizeof(unsigned int));
+	group->strips = calloc(group->strip_count, sizeof(group->strips[0]));
 	if (group->strips == NULL) {
 		goto group_fail;
 	}
@@ -65,7 +68,7 @@ static void add_pad_group_from_libinput(struct wlr_tablet_pad *pad,
 			++group->button_count;
 		}
 	}
-	group->buttons = calloc(group->button_count, sizeof(unsigned int));
+	group->buttons = calloc(group->button_count, sizeof(group->buttons[0]));
 	if (group->buttons == NULL) {
 		goto group_fail;
 	}

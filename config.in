@@ -76,7 +76,10 @@ client.focused_inactive #595959 #3b3b3b #e0e0e0 #2e9ef4 #595959
 client.unfocused #595959 #1b1b1b #e0e0e0 #2e9ef4 #595959
 
 # titlebar_border_radius 8
-# default_decoration border_radius 0 shadow false shadow_dynamic false shadow_size 40 shadow_blur 30 shadow_offset 40 40 shadow_color #00000070 dim false dim_color #00000040
+# default_decoration border_radius 0 shadow false shadow_dynamic false shadow_size 40 shadow_blur 30 shadow_offset 40 40 shadow_color #00000070 dim false dim_color #00000040 blur false blur_passes 3 blur_size 2
+# You can use `scrollmsg -t get_layer_surfaces` to display the namespace of all the mapped layer surfaces
+# Blur behind the bar, which is the layer surface with namespace "panel"
+# layer_blur panel true
 
 
 # Idle inhibit for fullscreen windows
@@ -100,6 +103,12 @@ layout_heights [0.33333333 0.5 0.666666667 1.0]
 # center_horizontal_if_fits true
 # center_vertical_if_fits true
 # workspace_next_on_output_create_empty true
+# workspace_special_dim_color #00000080
+# workspace_special_close_on_empty yes
+# workspace_special_hide_on_switch no
+# workspace_special_next_prev regular
+# workspace_special_slide top
+# workspace_special_ipc no
 # workspace_switch_wrapping true
 # xwayland_output_scale true
 # focus_wrapping no
@@ -124,6 +133,7 @@ animations {
     window_move yes 300 var 3 [ 0.215 0.61 0.355 1 ] off 0.05 6 [0 0.6 0.4 0 1 0 0.4 -0.6 1 -0.6]
     window_size yes spring 500 1
     workspace_switch yes 500 var simple [ 0.215 0.61 0.355 1 ]
+    workspace_special yes 300 var simple [ 0.215 0.61 0.355 1 ]
     window_fullscreen yes 500 var simple [ 0.3 0.5 0.4 1 ]
     jump yes 500 var simple [ 0.215 0.61 0.355 1 ]
     layer_shell yes 300 var 3 [ 0 0 1 1 ]
@@ -176,6 +186,14 @@ animations {
     # Layout mode
     bindsym $mod+bracketleft set_mode h
     bindsym $mod+bracketright set_mode v
+
+    # Split containers
+    bindsym $mod+s split h
+    bindsym $mod+Shift+s split v
+    bindsym $mod+Ctrl+s split none
+    # Focus parent/child
+    bindsym $mod+p focus parent
+    bindsym $mod+Shift+p focus child
 #
 # Moving around:
 #
@@ -394,6 +412,7 @@ bindsym  $mod+Shift+slash mode "filter"
     # Toggle pin
     bindsym --no-repeat $mod+a pin beginning
     bindsym --no-repeat $mod+Shift+a pin end
+    bindsym --no-repeat $mod+Ctrl+a floating_on_top toggle
 
     # Selection
     bindsym --no-repeat $mod+Insert selection toggle
@@ -422,6 +441,15 @@ bindsym  $mod+Shift+slash mode "filter"
     bindsym --no-repeat $mod+Alt+z scratchpad jump
 
     bindsym $mod+Ctrl+z workspace back_and_forth
+
+#
+# Special workspaces:
+#
+    # Show/hide the current special workspace, or creates one if there is none
+    # bindsym $mod+z workspace_special toggle
+    # Send the focused window to special:special, the special workspace that
+    # is created when you have none
+    # bindsym $mod+Shift+z move container to workspace special:special
 
 #
 # Mode modifiers

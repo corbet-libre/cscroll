@@ -198,6 +198,8 @@ static void destroy_xdg_popup_grab(struct wlr_xdg_popup_grab *xdg_grab) {
 
 	struct wlr_xdg_popup *popup, *tmp;
 	wl_list_for_each_safe(popup, tmp, &xdg_grab->popups, grab_link) {
+		wl_list_remove(&popup->grab_link);
+		popup->seat = NULL;
 		wlr_xdg_popup_destroy(popup);
 	}
 
@@ -337,6 +339,10 @@ static void xdg_popup_handle_reposition(
 	popup->scheduled.fields |= WLR_XDG_POPUP_CONFIGURE_REPOSITION_TOKEN;
 	popup->scheduled.reposition_token = token;
 
+	if (!popup->base->initialized) {
+		return;
+	}
+
 	wlr_xdg_surface_schedule_configure(popup->base);
 
 	wl_signal_emit_mutable(&popup->events.reposition, NULL);
@@ -363,6 +369,24 @@ static const struct xdg_popup_interface xdg_popup_implementation = {
 	.reposition = xdg_popup_handle_reposition,
 };
 
+static bool has_popup_ancestor(struct wlr_xdg_surface *surface,
+		struct wlr_xdg_surface *ancestor) {
+	while (surface) {
+		if (surface == ancestor) {
+			return true;
+		}
+
+		if (surface->role != WLR_XDG_SURFACE_ROLE_POPUP || !surface->popup ||
+				!surface->popup->parent) {
+			return false;
+		}
+
+		surface = wlr_xdg_surface_try_from_wlr_surface(surface->popup->parent);
+	}
+
+	return false;
+}
+
 static const struct wlr_surface_synced_impl surface_synced_impl = {
 	.state_size = sizeof(struct wlr_xdg_popup_state),
 };
@@ -376,6 +400,12 @@ void create_xdg_popup(struct wlr_xdg_surface *surface, struct wlr_xdg_surface *p
 	}
 
 	if (!set_xdg_surface_role(surface, WLR_XDG_SURFACE_ROLE_POPUP)) {
+		return;
+	}
+
+	if (parent && has_popup_ancestor(parent, surface)) {
+		wl_resource_post_error(surface->client->resource, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,
+			"a popup can't be its own ancestor");
 		return;
 	}
 

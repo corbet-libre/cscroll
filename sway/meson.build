@@ -75,6 +75,7 @@ sway_sources = files(
 	'commands/floating.c',
 	'commands/floating_minmax_size.c',
 	'commands/floating_modifier.c',
+	'commands/floating_on_top.c',
 	'commands/focus.c',
 	'commands/focus_follows_mouse.c',
 	'commands/focus_on_window_activation.c',
@@ -136,6 +137,7 @@ sway_sources = files(
 	'commands/smart_borders.c',
 	'commands/smart_gaps.c',
 	'commands/space.c',
+	'commands/split.c',
 	'commands/sticky.c',
 	'commands/swaybg_command.c',
 	'commands/swaynag_command.c',
@@ -155,6 +157,7 @@ sway_sources = files(
 	'commands/virtual_output.c',
 	'commands/workspace.c',
 	'commands/workspace_layout.c',
+	'commands/workspace_special.c',
 	'commands/ws_auto_back_and_forth.c',
 	'commands/xwayland.c',
 

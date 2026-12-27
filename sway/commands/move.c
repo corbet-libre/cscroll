@@ -116,7 +116,11 @@ static void workspace_focus_fullscreen(struct sway_workspace *workspace) {
 		if (focus_ws == workspace) {
 			struct sway_node *new_focus =
 				seat_get_focus_inactive(seat, &workspace->fullscreen->node);
-			seat_set_raw_focus(seat, new_focus);
+			if (seat->workspace == workspace) {
+				seat_set_focus(seat, new_focus);
+			} else {
+				seat_set_raw_focus(seat, new_focus);
+			}
 		}
 	}
 }
@@ -170,7 +174,8 @@ static void container_move_to_container(struct sway_container *container,
 			|| container_has_ancestor(destination, container)) {
 		return;
 	}
-	if (container_is_floating(container)) {
+	if (container_is_floating(container)
+			|| container_is_floating(destination)) {
 		container_move_to_workspace(container, destination->pending.workspace);
 		return;
 	}
@@ -339,11 +344,13 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
 			layout_container_global_box(container, false, &box);
 			struct sway_output *new_output = output_in_direction(argv[1],
 					old_output, box.x, box.y);
-			if (!new_output || !new_output->current.active_workspace) {
+			struct sway_workspace *new_ws = new_output ?
+				output_get_active_workspace(new_output) : NULL;
+			if (!new_ws) {
 				return cmd_results_new(CMD_FAILURE,
 					"Can't find output with name/direction '%s'", argv[1]);
 			}
-			destination = &new_output->current.active_workspace->node;
+			destination = &new_ws->node;
 		}
 	} else if (strcasecmp(argv[0], "mark") == 0) {
 		struct sway_container *dest_con = container_find_mark(argv[1]);
@@ -425,6 +432,10 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
 		}
 		if (!focus && old_ws) {
 			focus = seat_get_focus_inactive(seat, &old_ws->node);
+		}
+		if (focus && focus->type == N_CONTAINER) {
+			struct sway_container *window = seat_get_focus_inactive_view(seat, focus);
+			focus = window ? &window->node : focus;
 		}
 	}
 	seat_set_focus(seat, focus);
@@ -733,6 +744,7 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
 
 	if (container->pending.fullscreen_mode != FULLSCREEN_NONE) {
 		container_set_fullscreen(container, FULLSCREEN_NONE);
+		arrange_root();
 	}
 
 	if (!argc) {

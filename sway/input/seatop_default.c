@@ -49,15 +49,13 @@ static enum wlr_edges find_edge(struct sway_container *cont,
 
 	double cx, cy;
 	cursor_get_global_position(cursor, cont->pending.workspace, &cx, &cy);
-	const double scale = layout_transform_container_scale(cont, true);
 	struct wlr_fbox box;
 	layout_container_global_box(cont, true, &box);
-	const double x = box.x, y = box.y, width = box.width, height = box.height;
-	const double yb = y + (cont->pending.border == B_NORMAL ?
-		scale * container_titlebar_height() : 0.0);
+	const struct wlr_scene_decoration *frame = cont->decoration.full;
+	const double x = box.x, y = box.y, width = frame->width, height = frame->height;
+	const double yb = y + (frame->title_bar ? frame->title_bar_height : 0.0);
 	enum wlr_edges edge = 0;
-	const double border_thickness = cont->pending.border_thickness > 0 ?
-		fmax(1.0, scale * cont->pending.border_thickness) : 0.0;
+	const double border_thickness = frame->border_width;
 	if (cont->pending.border_left && cx < x + border_thickness) {
 		edge |= WLR_EDGE_LEFT;
 	}
@@ -378,7 +376,8 @@ static void handle_button(struct sway_seat *seat, uint32_t time_msec,
 	// Handle clicking an empty workspace
 	if (node && node->type == N_WORKSPACE && surface == NULL) {
 		if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
-			seat_set_focus(seat, node);
+			seat_set_focus(seat, node->sway_workspace->special ?
+				seat_get_focus_inactive(seat, node) : node);
 			transaction_commit_dirty();
 		}
 		seat_pointer_notify_button(seat, time_msec, button, state);
@@ -570,6 +569,10 @@ static void container_viewport_geometry(struct sway_workspace *workspace,
 
 static void check_focus_follows_mouse(struct sway_seat *seat,
 		struct seatop_default_event *e, struct sway_node *hovered_node) {
+	if (wlr_seat_keyboard_has_grab(seat->wlr_seat) && !seat->wlr_seat->drag) {
+		return;
+	}
+
 	// In infinite canvas mode, focus doesn't change while the viewport is
 	// panning until clicking a window
 	if (layout_edge_pan_active(seat) ||
@@ -746,6 +749,24 @@ static bool cursor_detect_shake(struct sway_cursor *cursor, uint32_t time_msec) 
 	return false;
 }
 
+// X11 windows don't scale with their workspace, so when they are scaled down they
+// may overlap in the X11 screen even if they don't overlap on screen. Raise the
+// one that needs to receive the pointer
+static void raise_xwayland_surface(struct wlr_surface *surface) {
+#if WLR_HAS_XWAYLAND
+	struct wlr_xwayland_surface *xsurface =
+		wlr_xwayland_surface_try_from_wlr_surface(surface);
+	if (!xsurface || xsurface->override_redirect) {
+		return;
+	}
+	struct sway_view *view = view_from_wlr_xwayland_surface(xsurface);
+	if (view && view->container &&
+			layout_transform_container_scale(view->container, false) < 1.0) {
+		wlr_xwayland_surface_restack(xsurface, NULL, XCB_STACK_MODE_ABOVE);
+	}
+#endif
+}
+
 static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
 	struct seatop_default_event *e = seat->seatop_data;
 	struct sway_cursor *cursor = seat->cursor;
@@ -777,6 +798,7 @@ static void handle_pointer_motion(struct sway_seat *seat, uint32_t time_msec) {
 
 	if (surface) {
 		if (seat_is_input_allowed(seat, surface)) {
+			raise_xwayland_surface(surface);
 			wlr_seat_pointer_notify_enter(seat->wlr_seat, surface, sx, sy);
 			wlr_seat_pointer_notify_motion(seat->wlr_seat, time_msec, sx, sy);
 		}
@@ -1300,6 +1322,7 @@ static void handle_rebase(struct sway_seat *seat, uint32_t time_msec) {
 
 	if (surface) {
 		if (seat_is_input_allowed(seat, surface) && !cursor->hidden) {
+			raise_xwayland_surface(surface);
 			wlr_seat_pointer_notify_enter(seat->wlr_seat, surface, sx, sy);
 			wlr_seat_pointer_notify_motion(seat->wlr_seat, time_msec, sx, sy);
 			wlr_seat_pointer_notify_frame(seat->wlr_seat);

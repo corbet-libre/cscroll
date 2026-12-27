@@ -87,6 +87,7 @@ static const struct cmd_handler handlers[] = {
 	{ "import", cmd_import },
 	{ "infinite_speed_scale", cmd_infinite_speed_scale },
 	{ "input", cmd_input },
+	{ "layer_blur", cmd_layer_blur },
 	{ "lua", cmd_lua },
 	{ "lua_eval", cmd_lua_eval },
 	{ "mode", cmd_mode },
@@ -116,6 +117,12 @@ static const struct cmd_handler handlers[] = {
 	{ "virtual_output", cmd_virtual_output },
 	{ "workspace", cmd_workspace },
 	{ "workspace_auto_back_and_forth", cmd_ws_auto_back_and_forth },
+	{ "workspace_special_close_on_empty", cmd_workspace_special_close_on_empty },
+	{ "workspace_special_dim_color", cmd_workspace_special_dim_color },
+	{ "workspace_special_hide_on_switch", cmd_workspace_special_hide_on_switch },
+	{ "workspace_special_ipc", cmd_workspace_special_ipc },
+	{ "workspace_special_next_prev", cmd_workspace_special_next_prev },
+	{ "workspace_special_slide", cmd_workspace_special_slide },
 	{ "workspace_switch_wrapping", cmd_workspace_switch_wrapping },
 	{ "xdg_activation_force", cmd_xdg_activation_force },
 };
@@ -180,6 +187,7 @@ static const struct cmd_handler command_handlers[] = {
 	{ "filter", cmd_filter },
 	{ "fit_size", cmd_fit_size },
 	{ "floating", cmd_floating },
+	{ "floating_on_top", cmd_floating_on_top },
 	{ "focus_ring", cmd_focus_ring },
 	{ "fullscreen", cmd_fullscreen },
 	{ "inhibit_idle", cmd_inhibit_idle },
@@ -205,6 +213,7 @@ static const struct cmd_handler command_handlers[] = {
 	{ "set_size", cmd_set_size },
 	{ "shortcuts_inhibitor", cmd_shortcuts_inhibitor },
 	{ "space", cmd_space },
+	{ "split", cmd_split },
 	{ "sticky", cmd_sticky },
 	{ "swap", cmd_swap },
 	{ "tiling_drag_level", cmd_tiling_drag_level },
@@ -214,6 +223,7 @@ static const struct cmd_handler command_handlers[] = {
 	{ "trailmark", cmd_trailmark },
 	{ "unmark", cmd_unmark },
 	{ "urgent", cmd_urgent },
+	{ "workspace_special", cmd_workspace_special },
 };
 
 static int handler_compare(const void *_a, const void *_b) {

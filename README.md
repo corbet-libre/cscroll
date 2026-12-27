@@ -58,8 +58,8 @@ supports some added features:
 
 * Animations: *scroll* supports very customizable animations.
 
-* *scroll* supports rounded borders and title bars, dimming of inactive
-  windows, and dynamic shadows with blur.
+* *scroll* supports rounded borders and title bars, blur for windows and layer
+  surfaces, dimming of inactive windows, and dynamic shadows with blur.
 
 * Content scaling: The content of individual windows can be scaled
   independently of the general output scale.
@@ -83,6 +83,13 @@ supports some added features:
 
 * `fitfraction` and `fitsplit` modes where tiled windows are constrained to the
   viewport, working in a similar way to classic tiled window managers.
+
+* [Split containerss](#splits) like in *sway*. `split h|v` splits a container.
+  You can use split containers inside the scrolling workspace, or treat the
+  whole workspace like one split container, as *sway* does.
+
+* [Special workspaces](#special-workspaces): hidden workspaces you can call
+  from anywhere, shown on top of the current one.
 
 * Several full screen modes: `workspace`, `global`, `application` and `layout`.
 
@@ -383,9 +390,9 @@ Modifying your `~/.bash_profile` like the following will let you start
 
 [[ -f ~/.bashrc ]] && . ~/.bashrc
 
-# If you want to use the vulkan renderer instead of the gles2 one (more
-# features, experimental, better performance) uncomment this line
-# export WLR_RENDERER=vulkan
+# If you want to use the gles2 renderer instead of the vulkan one (blur, HDR,
+# color profiles, better performance) uncomment this line
+# export WLR_RENDERER=gles2
 
 # Start scroll directly if you login from tty1
 if [ "$(tty)" = "/dev/tty1" ];then
@@ -495,14 +502,14 @@ read `man 5 scroll-output`
 
 *scroll* supports HDR like the latest version of *sway*.
 
-*scroll* can use two different renderers: gles2 (default) and vulkan. The
-vulkan renderer is experimental, but has better performance and supports more
-features, like advanced color profiles and **HDR**.
+*scroll* can use two different renderers: vulkan (default) and gles2. The
+vulkan renderer has better performance and supports more features, like
+advanced color profiles **HDR** and blur. *scroll* falls back to gles2 when
+vulkan is not available, or you can choose gles2 with
+`export WLR_RENDERER=gles2` in your `~/.bash_profile`.
 
-So, to enable HDR and advanced color profiles, you will have to use the vulkan
-renderer. Simply set `export WLR_RENDERER=vulkan` in your `~/.bash_profile` to
-choose the vulkan renderer over the default gles2 one, and then set `hdr on`
-in your monitor configuration as explained in `man 5 scroll-output`
+So, to enable HDR and advanced color profiles, you need the vulkan renderer.
+Set `hdr on` in your monitor configuration as explained in `man 5 scroll-output`
 
 
 ### Configuring Your Keyboard
@@ -559,7 +566,7 @@ titlebar_border_radius 8
 # the default decoration for windows has rounded borders of 12px radius
 default_decoration border_radius 12
 # These are all the options you can tweak for the default decoration
-# default_decoration border_radius 12 shadow true shadow_dynamic true shadow_size 40 shadow_blur 30 shadow_offset 40 40 shadow_color #00000070 dim false dim_color #00000040
+# default_decoration border_radius 12 shadow true shadow_dynamic true shadow_size 40 shadow_blur 30 shadow_offset 40 40 shadow_color #00000070 dim false dim_color #00000040 blur false blur_passes 3 blur_size 2
 
 # Use an inner gap of 4 and an outer gap of 20
 gaps inner 4
@@ -1039,6 +1046,9 @@ on screen while the viewport pans.
 Focus also supports `beginning` and `end`. Those arguments move you to the end
 or beginning of a column/row depending on the current mode.
 
+`focus parent` and `focus child` move the focus up and down the hierarchy of a
+container (see [Splits](#splits)). Commands like `move`, `resize` or `split`,
+act on the focused container.
 
 ### Window Movement
 
@@ -1072,11 +1082,11 @@ Hold the `floating_modifier` and the left button, or grab their title bar.
 A drag always begins with the window under the pointer. While you are dragging,
 if you want to move its parent container instead:
 
-* Scroll the mouse wheel up to select the column, and down to go back to the
-  window.
+* Scroll the mouse wheel up to select the parent container, and down to go back
+  to the window, level by level.
 * Click the other mouse button (the right one, unless you use
-  `floating_modifier ... inverse`) to select the column, and again to go back
-  to the window.
+  `floating_modifier ... inverse`) to cycle through the window and its parent
+  containers.
 * Use the `tiling_drag_level parent|child|cycle|<level>` command from a key
   binding. This works for touchpads and other devices with no wheel.
 
@@ -1088,6 +1098,37 @@ bindsym $mod+Ctrl+bracketright tiling_drag_level child
 The current selection is highlighted with the `client.selected` color, and the
 drop indicator shows the destination.
 
+Drop the container in the middle of a window to swap them, close to the edge
+to move it there, or in the area between the edge and the center to
+[split](#splits) the destination container and insert it there.
+
+### Splits
+
+The `split` command allows you to split containers manually like in *sway* or
+*i3*. You can use split containers within the scrolling layout.
+
+``` config
+split h|horizontal|v|vertical|t|toggle|n|none
+```
+
+* `split v` or `split h` divide the space of the focused window vertically or
+  horizontally. Splits can contain other splits, to any depth.
+
+* `split t` splits with the opposite layout of the parent.
+
+* `split none` undoes a split when there is only one child.
+
+`focus parent` and `focus child` navigate the containers. `set_size`,
+`cycle_size` and `resize` resize windows within their split. `toggle_size`
+can still make a window bigger than its split, though.
+
+``` config
+bindsym $mod+v split v
+bindsym $mod+Shift+v split h
+bindsym $mod+Ctrl+v split none
+bindsym $mod+u focus parent
+bindsym $mod+Shift+u focus child
+```
 
 ### Resizing
 
@@ -1296,6 +1337,60 @@ You can use this to quickly select one of them instead of having to cycle.
     bindsym $mod+z scratchpad show
     # Show all the scratchpad windows to quickly change focus to one of them
     bindsym --no-repeat $mod+Alt+z scratchpad jump
+```
+
+### Special Workspaces
+
+A special workspace is a workspace named `special:<name>`. It works like any
+other workspace, but it stays hidden until you call it, and then it is rendered
+*on top* of the current workspace. The workspace below stays visible, dimmed,
+and you can't reach its windows with the pointer until you hide the special
+workspace.
+
+``` config
+    # Show or hide the current special workspace
+    bindsym $mod+z workspace_special toggle
+    # Send the focused window to special workspace "1", without showing it
+    bindsym $mod+Shift+z move container to workspace special:1
+```
+
+`workspace_special toggle|show|hide [<name>]`
+
+* `toggle <name>` shows/hides `special:<name>`, bringing it from another output
+  or virtual output, or creating it if needed.
+* Without a name, the commands are for the *current* special workspace (the
+  last one used). If there are no special workspaces, `toggle` and `show` create
+  `special:1`.
+* `show` shows it, and `hide` hides it.
+
+You can use every command or window rules that take the name of a workspace,
+their names are all prefixed by `special:`.
+
+``` config
+    # Press mod+F12 to create a vifm window on the default special workspace
+    for_window [app_id="special_vifm"] resize set 60 ppt 90 ppt
+    bindsym $mod+F12 workspace_special show 1; exec $terminal --class special_vifm -e vifmrun;
+```
+
+Options related to special workspaces with their default values:
+
+``` config
+    # Color of the dimming surface below the special workspace
+    workspace_special_dim_color #00000080
+    # Hide the special workspace when closing its last window
+    workspace_special_close_on_empty yes
+    # Hide the special workspace when switching workspaces
+    workspace_special_hide_on_switch no
+    # From a special workspace, workspace next/prev go to a regular/special ws
+    workspace_special_next_prev regular
+    # Animation slides from top/bottom
+    workspace_special_slide top
+    # Bars and other IPC clients see special workspaces
+    workspace_special_ipc no
+
+    animations {
+        workspace_special yes 300 var simple [ 0.215 0.61 0.355 1 ]
+    }
 ```
 
 
@@ -1542,6 +1637,16 @@ logic is as follows when you call `pin`:
 During a scrolling gesture (touchpad or mouse), the pinned container moves
 with the rest of the layout. It goes back to its edge when the gesture ends.
 
+### Floating On Top
+
+Floating windows can be forced to float on top of every other floating window,
+whether they have focus or not.
+
+The command is `floating_on_top enable|disable|toggle`
+
+Among those floating windows marked "floating on top", the usual focus rules
+apply; the currently focused one rises to the top.
+
 ### Window Selection/Moving
 
 The command `selection` manages window/container selections. You can select
@@ -1767,10 +1872,12 @@ its layout/resizing/jump etc.
 The following options are supported globally and per output:
 
 `layout_default_width`: default is `0.5`. Set the default width for new
-columns ("horizontal" layout) or windows ("vertical" layouts).
+columns ("horizontal" layout) or windows ("vertical" layouts). `0` means use
+the natural width of the window.
 
 `layout_default_height`: default is `1.0`. Set the default height for new
-windows ("horizontal" layouts) or rows ("vertical" layouts).
+windows ("horizontal" layouts) or rows ("vertical" layouts). `0` means use
+the natural height of the window.
 
 `layout_widths`: it is an array of floating point values. The default
 is `[0.33333333, 0.5, 0.66666667, 1.0]`. These are the fractions `cycle_size`
@@ -1912,6 +2019,28 @@ is the last one, it will create a new workspace	instead	of wrapping to the
 first one. The new workspace will be the first unused one for that output.
 If `false`, instead of creating a new workspace, it will focus on the first one.
 
+`workspace_special_close_on_empty <yes|no>`: The default is `yes`. If `yes`,
+a special workspace closes when losing its last window.
+
+`workspace_special_dim_color <color>`: The default is `#00000080`. The color
+dimming the workspace below a special workspace.
+
+`workspace_special_hide_on_switch <yes|no>`: The default is `no`. If `no`,
+when there is a special workspace on screen, switching to a different workspace
+keeps the special workspace on top. If `yes`, it hides.
+
+`workspace_special_ipc <yes|no>`: The default is `no`. If `no`, special
+workspaces are not in the reply to `get_workspaces`, and there are no
+`workspace` events for them. For a bar, the workspace below the special one has
+focus. If `yes`, IPC clients see them like any other workspace.
+
+`workspace_special_next_prev <regular|special>`: The default is `regular`.
+When on a special workspace `workspace next|prev|next_on_output|prev_on_output`
+switch the `regular` workspace below, or the `special` workspaces.
+
+`workspace_special_slide <top|bottom>`: The default is `top`. Animates
+the special workspace slide from the `top` or `bottom.`
+
 `xwayland_output_scale <true|false>`: The default is `true`. If `true`,
 XWayland windows get fractional scaling. Make it `false` if you want XWayland
 windows to ignore the output's fractional scaling value and keep a scale of 1.
@@ -1940,7 +2069,8 @@ etc. The following options affect their properties.
 `default_decoration [border_radius <n>] [shadow true|false]
 [shadow_dynamic true|false]	[shadow_size <n>] [shadow_blur <n>]
 [shadow_offset x y]	[shadow_color #RRGGBBAA] [dim true|false]
-[dim_color #RRGGBBAA]`: Sets the default values for window decorations.
+[dim_color #RRGGBBAA] [blur true|false] [blur_passes <n>] [blur_size <n>]`:
+Sets the default values for window decorations.
 
 * `border radius`: Radius of the border, in pixels. Default is 0.
 * `shadow`: Turns on/off shadow casting for the window. Default is off.
@@ -1955,6 +2085,22 @@ shadows. Default is	30.
 Default is off.
 * `dim_color`: Color used to dim the content when the window is not in focus.
 Default is #00000040.
+* `blur`: Turns blur on/off. Default is off. Everything behind the window is
+blurred, other windows and the window's own shadow included, and it shows
+wherever the window is not opaque. It needs the vulkan renderer (default).
+With the `decoration` command it also accepts `toggle`. For example
+`bindsym $mod+b decoration blur toggle`, and it can be set per window
+with `for_window [app_id="kitty"] decoration blur true`.
+* `blur_passes`: How strong the blur is, from 1 to 8. Each pass doubles the
+radius of the blur. Default is 3.
+* `blur_size`: Fine control for the radius of the blur. It defines the distance
+between samples, in pixels, from 0 to 100. Default is 2.
+
+`layer_blur <namespace> true|false [passes <n>] [size <n>]`: Turns layer
+surface blur on/off. `namespace` defines the layer surface to configure, like
+`panel` for *scrollbar* (run `scrollmsg -t get_layer_surfaces` if you don't
+know the namespace of any layer surface you use). `passes` and `size` default
+to the values of `blur_passes` and `blur_size`.
 
 `titlebar_border_radius`: When title bars are enabled, this will set the
 radius of the top title bar borders. Default is 0.
@@ -2022,6 +2168,8 @@ screen.
 `set_size`, `fit_size`, `resize` commands)..
 
 `workspace_switch`: curve for workspace switching animations.
+
+`workspace_special`: curve for special workspaces sliding in and out.
 
 `overview`: used when turning on/off overview mode.
 
@@ -2285,6 +2433,11 @@ See `include/ipc.h` for `IPC_GET_SCROLLER`, `IPC_EVENT_SCROLLER`, `IPC_EVENT_LUA
 You can get data for mode/mode modifiers, overview and scale mode as well as
 trails and whether a view has an active trailmark.
 
+Special workspaces are not in the reply to `get_workspaces`, and they don't
+send `workspace` events, unless `workspace_special_ipc` is `yes`. Bars can
+show them using the `special_workspace` property of outputs, the `special`
+property of the scroller event and of workspaces in the tree.
+
 For anyone interested in creating modules for popular desktop bars, there is a
 reference implementation for the *scroll* modules in
 [gtkshell](https://github.com/dawsers/gtkshell).
@@ -2385,8 +2538,9 @@ They share most commands and configuration syntax, but *scroll* only supports a
 scrolling layout similar to [PaperWM](https://github.com/paperwm/PaperWM),
 [niri](https://github.com/YaLTeR/niri) or [hyprscroller](https://github.com/dawsers/hyprscroller).
 
-*scroll* removes all the original *sway*/*i3* layouts, but adds many new
-features, among them:
+*scroll* removes all the original *sway*/*i3* layouts, but still allows
+[splits](#splits), so you can merge scrolling and manual tiling containers. It
+also adds many new features, among them:
 
 * Animations: *scroll* supports very customizable animations.
 
@@ -2411,10 +2565,6 @@ features, among them:
 
 * `fitfraction` and `fitsplit` modes where tiled windows are constrained to the
   viewport, working in a similar way to classic tiled window managers.
-
-
-https://github.com/user-attachments/assets/335d4f53-e2e2-4b39-adc2-1de2aefbae6e
-
 
 * Several full screen modes: `workspace`, `global`, `application` and `layout`.
 
@@ -2454,11 +2604,12 @@ each one of them:
 ### Runtime Only Commands
 
 `align`, `animations_enable`, `cycle_size`, `decoration`, `filter`, `fit_size`,
-`focus begin/end`, `focus_ring`, `fullscreen application|layout`, `jump`, `layout_transpose`,
+`floating_on_top`, `focus begin/end`, `focus_ring`, `fullscreen application|layout`,
+`jump`, `layout_transpose`,
 `move beginning|end nomode`, `pin`, `resize` for floating windows,
 `scale_content`, `scale_workspace`, `scratchpad_minimize_view`,
 `scratchpad jump`, `selection`, `set_mode`, `set_size`, `space`,
-`tiling_drag_level`, `toggle_size`, `trail`, `trailmark`
+`tiling_drag_level`, `toggle_size`, `trail`, `trailmark`, `workspace_special`
 
 ### Config or Runtime Commands
 
@@ -2468,9 +2619,12 @@ insertion location.
 `center_horizontal_if_fits`, `center_vertical_if_fits`,
 `default_decoration`, `default_border csd`, `default_floating_border csd`,
 `focus_follows_mouse full`, `focus_wrapping stay`,
-`fullscreen_on_request default|layout`, `import`, `titlebar_border_radius`,
+`fullscreen_on_request default|layout`, `import`, `layer_blur`, `titlebar_border_radius`,
 `kill focused|unfocused|all`, `send_shortcut`, `workspace swap`,
-`virtual_output`, `xdg_activation_force`
+`virtual_output`, `workspace_special_close_on_empty`,
+`workspace_special_dim_color`, `workspace_special_hide_on_switch`,
+`workspace_special_ipc`, `workspace_special_next_prev`,
+`workspace_special_slide`, `xdg_activation_force`
 
 `lua`, `lua_eval` and API
 
@@ -2482,7 +2636,8 @@ Colors: `scroller`
 
 ### IPC Protocol
 
-commands: `GET_SCROLLER`, `GET_TRAILS`, `GET_SPACES`, `GET_BINDINGS`, `LUA_EVAL`
+commands: `GET_SCROLLER`, `GET_TRAILS`, `GET_SPACES`, `GET_BINDINGS`, `LUA_EVAL`,
+`GET_LAYER_SURFACES`
 
 events: `log`, `scroller`, `trails`, `lua`
 
@@ -2500,7 +2655,7 @@ events: `log`, `scroller`, `trails`, `lua`
 ### scrollmsg
 
 `--lua_repl`, `get_scroller`, `get_trails`, `get_spaces`, `get_bindings`,
-`lua_eval`
+`lua_eval`, `get_layer_surfaces`
 
 ## Testing
 

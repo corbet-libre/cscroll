@@ -94,6 +94,9 @@ struct sway_container_state {
 		float shadow_color_r, shadow_color_g, shadow_color_b, shadow_color_a;
 		bool dim;
 		float dim_color_r, dim_color_g, dim_color_b, dim_color_a;
+		bool blur;
+		int blur_passes;
+		double blur_size;
 	} decoration;
 
 	// These are in layout coordinates.
@@ -127,6 +130,7 @@ struct sway_container {
 	} decoration;
 
 	struct wlr_scene_shadow *shadow;
+	struct wlr_scene_blur *blur;
 
 	struct {
 		struct wlr_scene_tree *tree;
@@ -156,6 +160,10 @@ struct sway_container {
 	// directly; it'll also check that the container is floating.
 	bool is_sticky;
 
+	// Whether the container stays above the floating containers that don't
+	// have it set. It only has an effect while the container is floating.
+	bool floating_on_top;
+
 	// For C_ROOT, this has no meaning
 	// For other types, this is the position in layout coordinates
 	// Includes borders
@@ -176,7 +184,12 @@ struct sway_container {
 		double saved_width_fraction;
 		double saved_height_fraction;
 		double x, y, width, height;	// for floating containers
+		double toggled_width_fraction, toggled_height_fraction; // toggled child of a split, workspace relative fraction
 	} toggle_size;
+
+	// Size given to the container by its parent before it grows for children
+	// of forced size
+	double base_width, base_height;
 
 	struct {
 		struct sway_animated_variable x, y, w, h, a;
@@ -274,6 +287,11 @@ void container_update_representation(struct sway_container *container);
  * Return the height of a regular title bar.
  */
 size_t container_titlebar_height(void);
+
+/**
+ * output_snap_length() for the container's output.
+ */
+double container_snap_length(struct sway_container *con, double length);
 
 void floating_calculate_constraints(int *min_width, int *max_width,
 		int *min_height, int *max_height);
@@ -425,6 +443,14 @@ void container_replace(struct sway_container *container,
 		struct sway_container *replacement);
 
 void container_swap(struct sway_container *con1, struct sway_container *con2);
+
+void container_flatten(struct sway_container *container);
+
+/**
+ * Raise in the focus stack the containers from `top` to `con`.
+ */
+void container_raise_focus_chain(struct sway_seat *seat,
+		struct sway_container *con, struct sway_container *top);
 
 struct sway_container *container_split(struct sway_container *child,
 		enum sway_container_layout layout);

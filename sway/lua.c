@@ -1010,6 +1010,21 @@ static int scroll_container_get_sticky(lua_State *L) {
 	return 1;
 }
 
+static int scroll_container_get_floating_on_top(lua_State *L) {
+	int argc = lua_gettop(L);
+	if (argc == 0) {
+		lua_pushboolean(L, 0);
+		return 1;
+	}
+	struct sway_container *container = lua_to_container(L, -1);
+	if (!container) {
+		lua_pushboolean(L, 0);
+		return 1;
+	}
+	lua_pushboolean(L, container->floating_on_top);
+	return 1;
+}
+
 static int scroll_container_get_scratchpad(lua_State *L) {
 	int argc = lua_gettop(L);
 	if (argc == 0) {
@@ -1328,6 +1343,18 @@ static int scroll_container_get_children(lua_State *L) {
 	return 1;
 }
 
+static void add_container_views(lua_State *L, struct sway_container *container,
+		int *count) {
+	if (container->view) {
+		lua_push_node(L, &container->node);
+		lua_rawseti(L, -2, ++*count);
+		return;
+	}
+	for (int i = 0; i < container->pending.children->length; ++i) {
+		add_container_views(L, container->pending.children->items[i], count);
+	}
+}
+
 static int scroll_container_get_views(lua_State *L) {
 	int argc = lua_gettop(L);
 	if (argc == 0) {
@@ -1335,23 +1362,11 @@ static int scroll_container_get_views(lua_State *L) {
 		return 1;
 	}
 	struct sway_container *container = lua_to_container(L, -1);
-	if (!container) {
-		lua_createtable(L, 0, 0);
-		return 1;
-	}
-	if (container->view) {
-		lua_createtable(L, 1, 0);
-		lua_push_node(L, &container->node);
-		lua_rawseti(L, -2, 1);
-	} else {
-		int len = container->pending.children->length;
-		lua_checkstack(L, len + STACK_MIN);
-		lua_createtable(L, len, 0);
-		for (int i = 0; i < len; ++i) {
-			struct sway_container *con = container->pending.children->items[i];
-			lua_push_node(L, con->view ? &con->node : NULL);
-			lua_rawseti(L, -2, i + 1);
-		}
+	lua_checkstack(L, STACK_MIN);
+	lua_createtable(L, 0, 0);
+	if (container) {
+		int count = 0;
+		add_container_views(L, container, &count);
 	}
 	return 1;
 }
@@ -1713,6 +1728,21 @@ static int scroll_workspace_get_pin(lua_State *L) {
 	struct sway_workspace *workspace = lua_to_workspace(L, -1);
 	lua_push_node(L, (workspace && workspace->layout.pin.container) ?
 			&workspace->layout.pin.container->node : NULL);
+	return 1;
+}
+
+static int scroll_workspace_get_special(lua_State *L) {
+	int argc = lua_gettop(L);
+	if (argc == 0) {
+		lua_pushnil(L);
+		return 1;
+	}
+	struct sway_workspace *workspace = lua_to_workspace(L, -1);
+	if (!workspace) {
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_pushboolean(L, workspace->special);
 	return 1;
 }
 
@@ -2164,6 +2194,7 @@ static luaL_Reg const scroll_lib[] = {
 	{ "container_get_floating", scroll_container_get_floating },
 	{ "container_get_opacity", scroll_container_get_opacity },
 	{ "container_get_sticky", scroll_container_get_sticky },
+	{ "container_get_floating_on_top", scroll_container_get_floating_on_top },
 	{ "container_get_scratchpad", scroll_container_get_scratchpad },
 	{ "container_get_width_fraction", scroll_container_get_width_fraction },
 	{ "container_get_height_fraction", scroll_container_get_height_fraction },
@@ -2193,6 +2224,7 @@ static luaL_Reg const scroll_lib[] = {
 	{ "workspace_get_height", scroll_workspace_get_height },
 	{ "workspace_get_output", scroll_workspace_get_output },
 	{ "workspace_get_pin", scroll_workspace_get_pin },
+	{ "workspace_get_special", scroll_workspace_get_special },
 	{ "output_get_enabled", scroll_output_get_enabled },
 	{ "output_get_name", scroll_output_get_name },
 	{ "output_get_active_workspace", scroll_output_get_active_workspace },
@@ -2427,8 +2459,8 @@ static void execute_buffer(json_object *obj, const char *buf) {
 		json_object_object_add(obj, "success", json_object_new_boolean(true));
 		int nresults = lua_gettop(config->lua.state) - top + 1;
 		json_object *results = json_object_new_array();
-		for (int i = 1; i <= nresults; ++i) {
-			json_object_array_add(results, lua_value_to_json(config->lua.state, i));
+		for (int i = 0; i < nresults; ++i) {
+			json_object_array_add(results, lua_value_to_json(config->lua.state, top + i));
 		}
 		lua_settop(config->lua.state, top - 1);
 		json_object_object_add(obj, "results", results);

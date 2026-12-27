@@ -100,7 +100,7 @@ static void xdg_imported_handle_set_parent_of(struct wl_client *client,
 	child->xdg_toplevel_set_parent.notify = handle_child_xdg_toplevel_set_parent;
 
 	if (!wlr_xdg_toplevel_set_parent(child_toplevel, toplevel)) {
-		wl_resource_post_error(toplevel->resource,
+		wl_resource_post_error(child_toplevel->resource,
 			XDG_TOPLEVEL_ERROR_INVALID_PARENT,
 			"a toplevel cannot be a parent of itself or its ancestor");
 		free(child);
@@ -229,7 +229,7 @@ static void xdg_exporter_handle_export(struct wl_client *wl_client,
 	zxdg_exported_v2_send_handle(exported->resource, exported->base.handle);
 
 	exported->xdg_toplevel_destroy.notify = handle_xdg_toplevel_destroy;
-	wl_signal_add(&xdg_toplevel->base->events.destroy, &exported->xdg_toplevel_destroy);
+	wl_signal_add(&xdg_toplevel->events.destroy, &exported->xdg_toplevel_destroy);
 }
 
 static const struct zxdg_exporter_v2_interface xdg_exporter_impl = {

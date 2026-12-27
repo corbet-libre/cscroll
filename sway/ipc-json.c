@@ -19,6 +19,7 @@
 #include "sway/tree/virtual_output.h"
 #include "sway/tree/space.h"
 #include "sway/output.h"
+#include "sway/layers.h"
 #include "sway/input/input-manager.h"
 #include "sway/input/cursor.h"
 #include "sway/input/keyboard.h"
@@ -294,6 +295,7 @@ static json_object *ipc_json_create_node(int id, const char* type, char *name,
 	json_object_object_add(object, "focus", focus);
 	json_object_object_add(object, "fullscreen_mode", json_object_new_int(0));
 	json_object_object_add(object, "sticky", json_object_new_boolean(false));
+	json_object_object_add(object, "floating_on_top", json_object_new_boolean(false));
 	json_object_object_add(object, "floating", NULL);
 	json_object_object_add(object, "scratchpad_state", NULL);
 
@@ -404,8 +406,11 @@ static void ipc_json_describe_enabled_output(struct sway_output *output,
 	if (!sway_assert(ws, "Expected output to have a workspace")) {
 		return;
 	}
+	struct sway_workspace *base = workspace_get_base(ws);
 	json_object_object_add(object, "current_workspace",
-			json_object_new_string(ws->name));
+			json_object_new_string(base ? base->name : ws->name));
+	json_object_object_add(object, "special_workspace", ws->special ?
+			json_object_new_string(ws->name) : NULL);
 
 	json_object *modes_array = json_object_new_array();
 	struct wlr_output_mode *mode;
@@ -564,6 +569,8 @@ static void ipc_json_describe_workspace(struct sway_workspace *workspace,
 				virtual_output_is_visible(workspace->virtual_output)));
 	json_object_object_add(object, "urgent",
 			json_object_new_boolean(workspace->urgent));
+	json_object_object_add(object, "special",
+			json_object_new_boolean(workspace->special));
 	json_object_object_add(object, "representation", workspace->representation ?
 			json_object_new_string(workspace->representation) : NULL);
 
@@ -633,8 +640,8 @@ static void ipc_json_describe_view(struct sway_container *c, json_object *object
 	struct wlr_box window_box = {
 		c->pending.content_x - c->pending.x,
 		has_titlebar ? 0 : c->pending.content_y - c->pending.y,
-		c->pending.content_width,
-		c->pending.content_height
+		round(view_surface_to_layout(c->view, c->pending.content_width)),
+		round(view_surface_to_layout(c->view, c->pending.content_height))
 	};
 
 	json_object_object_add(object, "window_rect", ipc_json_create_rect(&window_box));
@@ -769,6 +776,7 @@ static void ipc_json_describe_container(struct sway_container *c, json_object *o
 		view_is_urgent(c->view) : container_has_urgent_child(c);
 	json_object_object_add(object, "urgent", json_object_new_boolean(urgent));
 	json_object_object_add(object, "sticky", json_object_new_boolean(c->is_sticky));
+	json_object_object_add(object, "floating_on_top", json_object_new_boolean(c->floating_on_top));
 
 	// sway doesn't track the floating reason, so we can't use "auto_on" or "user_off"
 	json_object_object_add(object, "floating",
@@ -989,6 +997,11 @@ static json_object *describe_libinput_device(struct libinput_device *device) {
 		case LIBINPUT_CONFIG_TAP_MAP_LMR:
 			button_map = "lmr";
 			break;
+#if HAVE_LIBINPUT_CONFIG_TAP_MAP_LRN
+		case LIBINPUT_CONFIG_TAP_MAP_LRN:
+			button_map = "lrn";
+			break;
+#endif
 		}
 		json_object_object_add(object, "tap_button_map",
 				json_object_new_string(button_map));
@@ -1589,6 +1602,7 @@ json_object *ipc_json_describe_scroller(struct sway_workspace *workspace) {
 	json_object *object = json_object_new_object();
 
 	json_object_object_add(object, "workspace", json_object_new_string(workspace->name));
+	json_object_object_add(object, "special", json_object_new_boolean(workspace->special));
 	json_object_object_add(object, "overview", json_object_new_boolean(layout_overview_mode(workspace) != OVERVIEW_DISABLED));
 	json_object_object_add(object, "scaled", json_object_new_boolean(layout_scale_enabled(workspace)));
 	json_object_object_add(object, "scale", json_object_new_double(layout_scale_get(workspace)));
@@ -1791,6 +1805,9 @@ json_object *ipc_json_describe_switch_binding(struct sway_switch_binding *bindin
 	case WLR_SWITCH_TYPE_KEYPAD_SLIDE:
 		type = json_object_new_string("keypad_slide");
 		break;
+	case WLR_SWITCH_TYPE_CAMERA_LENS_COVER:
+		type = json_object_new_string("camera_lens_cover");
+		break;
 	}
 	json_object_object_add(json_binding, "input_type", type);
 
@@ -1972,4 +1989,97 @@ json_object *ipc_json_describe_binding_mode(struct sway_mode *mode) {
 	json_object_object_add(json_mode, "bindings", bindings);
 
 	return json_mode;
+}
+
+static const char *ipc_json_layer_description(enum zwlr_layer_shell_v1_layer layer) {
+	switch (layer) {
+	case ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND:
+		return "background";
+	case ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM:
+		return "bottom";
+	case ZWLR_LAYER_SHELL_V1_LAYER_TOP:
+		return "top";
+	case ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY:
+		return "overlay";
+	}
+	return "unknown";
+}
+
+static const char *ipc_json_keyboard_interactivity_description(
+		enum zwlr_layer_surface_v1_keyboard_interactivity interactivity) {
+	switch (interactivity) {
+	case ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE:
+		return "none";
+	case ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE:
+		return "exclusive";
+	case ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND:
+		return "on_demand";
+	}
+	return "unknown";
+}
+
+json_object *ipc_json_describe_layer_surface(struct sway_layer_surface *surface) {
+	struct wlr_layer_surface_v1 *layer_surface = surface->layer_surface;
+	struct wlr_layer_surface_v1_state *state = &layer_surface->current;
+	json_object *object = json_object_new_object();
+
+	json_object_object_add(object, "id", json_object_new_int((int)surface->node.id));
+	json_object_object_add(object, "namespace",
+		json_object_new_string(layer_surface->namespace));
+
+	pid_t pid;
+	wl_client_get_credentials(wl_resource_get_client(layer_surface->resource),
+		&pid, NULL, NULL);
+	json_object_object_add(object, "pid", json_object_new_int(pid));
+
+	json_object_object_add(object, "output",
+		json_object_new_string(surface->output->wlr_output->name));
+	json_object_object_add(object, "layer",
+		json_object_new_string(ipc_json_layer_description(state->layer)));
+	json_object_object_add(object, "mapped",
+		json_object_new_boolean(layer_surface->surface->mapped));
+
+	struct sway_seat *seat = input_manager_get_default_seat();
+	json_object_object_add(object, "focused",
+		json_object_new_boolean(seat->focused_layer == layer_surface));
+	json_object_object_add(object, "keyboard_interactivity",
+		json_object_new_string(ipc_json_keyboard_interactivity_description(
+			state->keyboard_interactive)));
+
+	json_object *anchor = json_object_new_array();
+	if (state->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) {
+		json_object_array_add(anchor, json_object_new_string("top"));
+	}
+	if (state->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM) {
+		json_object_array_add(anchor, json_object_new_string("bottom"));
+	}
+	if (state->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT) {
+		json_object_array_add(anchor, json_object_new_string("left"));
+	}
+	if (state->anchor & ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT) {
+		json_object_array_add(anchor, json_object_new_string("right"));
+	}
+	json_object_object_add(object, "anchor", anchor);
+
+	json_object_object_add(object, "exclusive_zone",
+		json_object_new_int(state->exclusive_zone));
+
+	json_object *margin = json_object_new_object();
+	json_object_object_add(margin, "top", json_object_new_int(state->margin.top));
+	json_object_object_add(margin, "right", json_object_new_int(state->margin.right));
+	json_object_object_add(margin, "bottom", json_object_new_int(state->margin.bottom));
+	json_object_object_add(margin, "left", json_object_new_int(state->margin.left));
+	json_object_object_add(object, "margin", margin);
+
+	// The scene node is positioned relative to the output, with the size
+	// acknowledged by the client
+	struct wlr_box box = {
+		.x = surface->output->lx + round(surface->tree->node.x),
+		.y = surface->output->ly + round(surface->tree->node.y),
+		.width = state->actual_width,
+		.height = state->actual_height,
+	};
+	json_object_object_add(object, "rect", ipc_json_create_rect(&box));
+
+	return object;
 }

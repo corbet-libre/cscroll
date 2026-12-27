@@ -41,6 +41,7 @@ static void virtual_keyboard_keymap(struct wl_client *client,
 	struct wlr_virtual_keyboard_v1 *keyboard =
 		wlr_virtual_keyboard_v1_from_resource(resource);
 	if (keyboard == NULL) {
+		close(fd);
 		return;
 	}
 
@@ -48,12 +49,14 @@ static void virtual_keyboard_keymap(struct wl_client *client,
 		wl_resource_post_error(resource,
 			ZWP_VIRTUAL_KEYBOARD_V1_ERROR_INVALID_KEYMAP_FORMAT,
 			"Invalid keymap format");
+		close(fd);
 		return;
 	}
 
 	if (format == WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP) {
 		keyboard->has_keymap = true;
 		close(fd);
+		wlr_keyboard_set_keymap(&keyboard->keyboard, NULL);
 		return;
 	}
 

@@ -92,14 +92,22 @@ struct sway_output *all_output_by_name_or_id(const char *name_or_id) {
 
 struct sway_workspace *output_get_active_workspace(struct sway_output *output) {
 	struct sway_seat *seat = input_manager_current_seat();
-	struct sway_node *focus = seat_get_active_tiling_child(seat, &output->node);
-	if (!focus) {
-		if (!output->workspaces->length) {
-			return NULL;
+	struct sway_seat_node *current;
+	wl_list_for_each(current, &seat->focus_stack, link) {
+		struct sway_node *node = current->node;
+		if (node->type != N_WORKSPACE || node->sway_workspace->output != output) {
+			continue;
 		}
-		return output->workspaces->items[0];
+		struct sway_workspace *ws = node->sway_workspace;
+		if (ws->special && !workspace_virtual_output_shows(ws)) {
+			continue;
+		}
+		struct sway_workspace *active =
+			virtual_output_get_active_workspace(ws->virtual_output);
+		return active ? active : ws;
 	}
-	return focus->sway_workspace;
+	// Special workspaces are sorted after regular ones
+	return output->workspaces->length ? output->workspaces->items[0] : NULL;
 }
 
 struct send_frame_done_data {
@@ -207,15 +215,7 @@ static void send_frame_done_iterator(struct wlr_scene_buffer *buffer,
 	}
 }
 
-static enum wlr_scale_filter_mode get_scale_filter(struct sway_output *output,
-		struct wlr_scene_buffer *buffer) {
-	// if we are scaling down, we should always choose linear
-	if (buffer->dst_width > 0 && buffer->dst_height > 0 && (
-			buffer->dst_width < buffer->WLR_PRIVATE.buffer_width ||
-			buffer->dst_height < buffer->WLR_PRIVATE.buffer_height)) {
-		return WLR_SCALE_FILTER_BILINEAR;
-	}
-
+static enum wlr_scale_filter_mode get_scale_filter(struct sway_output *output) {
 	switch (output->scale_filter) {
 	case SCALE_FILTER_LINEAR:
 		return WLR_SCALE_FILTER_BILINEAR;
@@ -254,7 +254,7 @@ void output_configure_scene(struct sway_output *output,
 		// We don't want to damage outputs that aren't our current output that
 		// we're configuring
 		if (output) {
-			buffer->filter_mode = get_scale_filter(output, buffer);
+			buffer->filter_mode = get_scale_filter(output);
 		}
 
 		wlr_scene_buffer_set_opacity(buffer, opacity);

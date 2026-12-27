@@ -118,6 +118,10 @@ The following commands may only be used in the configuration file.
 	Default is not defined, so it uses _default_ unless you set one up in your
 	config. It is the curve for workspace switching animations.
 
+	*workspace_special* enabled [duration] [var animation curve] [off animation curve]
+	Default is not defined, so it uses _default_ unless you set one up in your
+	config. It is the curve for special workspaces sliding in and out.
+
 	*overview* enabled [duration] [var animation curve] [off animation curve]
 	Default is not defined, so it uses _default_ unless you set one up in your
 	config. It is the curve used when turning on/off overview mode.
@@ -349,7 +353,8 @@ The following commands may only be used in the configuration file.
 
 *layout_default_height* <number>
 	Default is _1.0_. Sets the default height for new windows
-	("horizontal" layouts) or rows ("vertical" layouts).
+	("horizontal" layouts) or rows ("vertical" layouts). _0_ means use the
+	natural height of the window.
 
 *layout_follow_output* yes|no
 	When enabled, moving a workspace to another output (or to another
@@ -363,7 +368,8 @@ The following commands may only be used in the configuration file.
 
 *layout_default_width* <number>
 	Default is _0.5_. Sets the default width for new columns
-	("horizontal" layout) or windows ("vertical" layouts).
+	("horizontal" layout) or windows ("vertical" layouts). _0_ means use the
+	natural width of the window.
 
 *layout_heights* <array of numbers>
 	Default is _[0.33333333 0.5 0.66666667 1.0]_. These are the fractions
@@ -524,7 +530,8 @@ They are expected to be used with *bindsym* or at runtime through *scrollmsg*(1)
 
 *decoration* [border_radius <n>] [shadow true|false] [shadow_dynamic true|false] \
 [shadow_size <n>] [shadow_blur <n>] [shadow_offset x y] [shadow_color #RRGGBBAA] \
-[dim true|false] [dim_color #RRGGBBAA]
+[dim true|false] [dim_color #RRGGBBAA] [blur true|false] [blur_passes <n>] \
+[blur_size <n>]
 	Sets the focused window's decoration parameters
 
 	_border radius_: Radius of the border, in pixels.
@@ -537,6 +544,10 @@ They are expected to be used with *bindsym* or at runtime through *scrollmsg*(1)
 	_shadow_color_: Color of the shadow.
 	_dim_: Turns on/off dimming of the content when the window is not in focus.
 	_dim_color_: Color used to dim the content when the window is not in focus.
+	_blur_: Turns on/off window blur (_true_, _false_ or _toggle_). It works
+		where the window is not opaque. See *default_decoration* for details.
+	_blur_passes_: How strong the blur is. Each pass doubles its radius.
+	_blur_size_: Fine control of the radius of the blur.
 
 *exit*
 	Exit scroll and end your Wayland session.
@@ -579,6 +590,11 @@ They are expected to be used with *bindsym* or at runtime through *scrollmsg*(1)
 
 *floating* enable|disable|toggle
 	Make focused window floating, non-floating, or the opposite of what it is now.
+
+*floating_on_top* enable|disable|toggle
+	Make a floating window stay on top of other floating windows that are not
+	marked _floating_on_top_. Among floating on top windows, focusing one raises
+	it to the top.
 
 <criteria> *focus*
 	Moves focus to the container that matches the specified criteria.
@@ -1132,6 +1148,17 @@ set|plus|minus|toggle <amount>
 
 	_delete_ deletes the space with _name_ if there is any.
 
+*split* h|horizontal|v|vertical|t|toggle|n|none
+	Splits the focused container like in _sway_: it is wrapped by a new split
+	container with a horizontal (_h_) or vertical (_v_) layout, which takes its
+	place and size. _t_ splits it with the opposite layout of its parent.
+
+	_none_ undoes a split If the focused container is the only child of its
+	parent, the parent is replaced by the container.
+
+	*resize*, *set_size* and *cycle_size* resize containers within their
+	split but *toggle_size* can make them bigger while toggled.
+
 *sticky* enable|disable|toggle
 	"Sticks" a floating window to the current output so that it shows up on all
 	workspaces.
@@ -1654,7 +1681,7 @@ The default colors are:
 *default_decoration* [border_radius <n>] [shadow true|false] \
 [shadow_dynamic true|false]	[shadow_size <n>] [shadow_blur <n>] \
 [shadow_offset x y]	[shadow_color #RRGGBBAA] [dim true|false] \
-[dim_color #RRGGBBAA]
+[dim_color #RRGGBBAA] [blur true|false] [blur_passes <n>] [blur_size <n>]
 	Sets the default values for window decorations.
 
 	_border radius_: Radius of the border, in pixels. Default is 0.
@@ -1671,6 +1698,15 @@ The default colors are:
 		Default is off.
 	_dim_color_: Color used to dim the content when the window is not in focus.
 		Default is #00000040.
+	_blur_: Turns on/off window blur. Default is off. Everything behind the
+		window is blurred, other windows and the window's own shadow included.
+		The window needs to have some transparency. See *opacity*.
+		Blur needs the Vulkan renderer (default).
+	_blur_passes_: How strong the blur is, from 1 to 8. Each pass doubles the
+		radius of the blur, and makes it a little more expensive. 0 turns
+		the blur off. Default is 3.
+	_blur_size_: Fine control of the radius of the blur. It is the distance
+		between the samples, in pixels, from 0 to 100. Default is 2.
 
 *default_floating_border* normal|none|pixel|csd [<n>]
 	Set default border style for new floating windows. This only applies to
@@ -2162,11 +2198,68 @@ lua $lua_scripts/workspace_exec.lua 1 exec kitty
 	switch to workspace 2, then invoke the *workspace 2* command again, you
 	will be returned to workspace 1. Default is _no_.
 
+*workspace_special* toggle|show|hide [<name>]
+	Special workspaces are workspaces named _special:<name>_. They work like
+	any other workspace, but they are hidden until recalled. A specialworkspace
+	is rendered above the workspace of the focused virtual output, which stays
+	visible below, dimmed.
+
+	_toggle_ hides/shows the special workspace _special:<name>_ on the current
+	virtual output. _show_ shows it, and _hide_ hides it. _show_ and _toggle_
+	can create it if it does not exist. _name_ may include the _special:_
+	prefix, but it is not needed.
+
+	Without a name, the command applies to the special workspace that was last
+	in focus. If there are no special workspaces, _show_ and _toggle_ create
+	_special:1_.
+
+	You can use every command or window rules that take the name of a workspace,
+	their names are all prefixed by _special:_.
+
+*workspace_special_close_on_empty* yes|no
+	The default is _yes_. When _yes_, a special workspace closes when losing
+	its last window.
+
+*workspace_special_dim_color* <color>
+	The default is _#00000080_. The color dimming the workspace below a special
+	workspace.
+
+*workspace_special_hide_on_switch* yes|no
+	The default is _no_. When _no_, if there is a special workspace on screen,
+	switching to a different workspace keeps the special workspace on top.
+	When _yes_, the special workspace hides.
+
+*workspace_special_ipc* yes|no
+	The default is _no_. When _no_, special workspaces are not in the reply of
+	_get_workspaces_, and there are no _workspace_ events for them. For IPC
+	clients like bars, the workspace below a special workspace has focus. When
+	_yes_, they are listed like any other workspace. See *scroll-ipc*(7).
+
+*workspace_special_next_prev* regular|special
+	The default is _regular_. When on a special workspace,
+	*workspace next|prev|next_on_output|prev_on_output* switch the _regular_
+	workspace below, or the _special_ workspace, sorted by name.
+
+*workspace_special_slide* top|bottom
+	The default is _top_. Animates the special workspaces slide from the _top_
+	or _bottom_, using the _workspace_special_ animation.
+
 *xdg_activation_force* <true|false>
 	The default is _false_. When _true_, clients that don't implement the
 	xdg-activation protocol correctly will be able to activate focus on other
 	windows. See *focus_on_window_activation* to set the state of the activated
 	window to _urgent_ or _focused_.
+
+*layer_blur* <namespace> true|false [passes <n>] [size <n>]
+	Turns on/off layer surface blur for the surfaces of a _namespace_,
+	for example _panel_ for scrollbar. *scrollmsg -t get_layer_surfaces* shows
+	the namespace of every layer surface. _passes_ and _size_ work like
+	_blur_passes_ and _blur_size_ in *default_decoration*, and default to their
+	values there.
+
+	Blur covers the whole surface, so it works better on surfaces that are
+	translucent, not those with transparent gaps or rounded shapes. Like blur
+	for windows, it needs the Vulkan renderer (default).
 
 *lua* <path> [<args...>]
 	Loads and executes the lua script at _path_ with optional _args_. _path_
@@ -2564,16 +2657,22 @@ local process_data = scroll.exec_process("kitty")
 *container_get_sticky(container)*
 	Returns _true_ if the container is sticky, otherwise _false_.
 
+*container_get_floating_on_top(container)*
+	Returns _true_ if the container is set as floating on top, otherwise
+	_false_.
+
 *container_get_scratchpad(container)*
 	Returns _true_ if the container is in the scratchpad, otherwise _false_.
 
 *container_get_width_fraction(container)*
 	Returns the value for the container's width fraction. This value is used
-	to compute the width of the container.
+	to compute the width of the container. It is relative to the width of the
+	workspace.
 
 *container_get_height_fraction(container)*
 	Returns the value for the container's height fraction. This value is used
-	to compute the height of the container.
+	to compute the height of the container. It is relative to the height of the
+	workspace.
 
 *container_get_width(container)*
 	Returns a floating point value with the _container_'s width in pixels.
@@ -2636,8 +2735,8 @@ local process_data = scroll.exec_process("kitty")
 
 *container_get_children(container)*
 	Returns an array with all the children containers of _container_, if any.
-	Only top level containers have children. Only bottom level containers have
-	views.
+	Only container that are not views have children. Only containers without
+	children have views.
 
 *container_get_views(container)*
 	Returns an array with all the views inside the _container_.
@@ -2713,6 +2812,9 @@ local process_data = scroll.exec_process("kitty")
 
 *workspace_get_pin(workspace)*
 	Returns the _workspace's_ pinned container ID, or nil if none.
+
+*workspace_get_special(workspace)*
+	Returns _true_ if _workspace_ is a special workspace, _false_ otherwise.
 
 *workspace_get_output(workspace)*
 	Returns the _workspace's_ output ID, or nil if none.

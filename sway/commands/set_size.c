@@ -22,6 +22,9 @@ static struct cmd_results *set_size_floating(enum sway_layout_axis axis, double 
 	if (container_is_scratchpad_hidden_or_child(current)) {
 		return cmd_results_new(CMD_FAILURE, "Cannot set_size a hidden scratchpad container");
 	}
+	if (current->pending.fullscreen_mode != FULLSCREEN_NONE) {
+		return cmd_results_new(CMD_FAILURE, "Cannot set_size a floating container in full screen");
+	}
 
 	int min_width, max_width, min_height, max_height;
 	floating_calculate_constraints(&min_width, &max_width,
@@ -36,14 +39,20 @@ static struct cmd_results *set_size_floating(enum sway_layout_axis axis, double 
 		current->pending.x -= 0.5 * grow_width;
 		current->pending.width = width;
 		current->pending.content_x -= 0.5 * grow_width;
-		current->pending.content_width += grow_width;
+		if (current->view) {
+			current->pending.content_width +=
+				view_layout_to_surface(current->view, grow_width);
+		}
 	} else {
 		const double height = fmax(min_height, fmin(fraction * workspace->height, max_height));
 		const double grow_height = height - current->pending.height;
 		current->pending.y -= 0.5 * grow_height;
 		current->pending.height = height;
 		current->pending.content_y -= 0.5 * grow_height;
-		current->pending.content_height += grow_height;
+		if (current->view) {
+			current->pending.content_height +=
+				view_layout_to_surface(current->view, grow_height);
+		}
 	}
 
 	transaction_set_animation(ANIMATION_WINDOW_SIZE);
@@ -62,43 +71,15 @@ static struct cmd_results *set_size_tiled(enum sway_layout_axis axis, double fra
 		return cmd_results_new(CMD_FAILURE, "Cannot set_size a hidden scratchpad container");
 	}
 
-	enum sway_container_layout layout = layout_get_type(config->handler_context.workspace);
-	bool horizontal = axis & AXIS_HORIZONTAL;
-	if ((layout == L_HORIZ && horizontal) || (layout == L_VERT && !horizontal)) {
-		if (current->pending.parent) {
-			// Choose parent if not at workspace level yet
-			current = current->pending.parent;
-		}
+	// Inside splits, the fraction is relative to the parent
+	double total;
+	if (layout_resize_get_fraction(current, axis, &total) < 0.0) {
+		return cmd_results_new(CMD_FAILURE, "Cannot resize the container in that direction");
 	}
-
-	if (horizontal) {
-		layout_fit_set_fraction(current, AXIS_HORIZONTAL, fraction);
-		if (layout == L_HORIZ) {
-			// If it has children, propagate its width_fraction, overwriting whatever they had
-			for (int i = 0; i < current->pending.children->length; ++i) {
-				struct sway_container *con = current->pending.children->items[i];
-				con->width_fraction = current->width_fraction;
-			}
-		}
-	} else {
-		layout_fit_set_fraction(current, AXIS_VERTICAL, fraction);
-		if (layout == L_VERT) {
-			// If it has children, propagate its width_fraction, overwriting whatever they had
-			for (int i = 0; i < current->pending.children->length; ++i) {
-				struct sway_container *con = current->pending.children->items[i];
-				con->height_fraction = current->height_fraction;
-			}
-		}
-	}
+	layout_resize_set_fraction(current, axis, fraction);
 
 	transaction_set_animation(ANIMATION_WINDOW_SIZE);
-	if (current->pending.parent) {
-		arrange_container(current->pending.parent);
-	} else {
-		arrange_workspace(current->pending.workspace);
-	}
-
-	layout_tiling_resize_callback(current);
+	arrange_workspace(current->pending.workspace);
 
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }

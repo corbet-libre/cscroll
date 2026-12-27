@@ -271,6 +271,16 @@ const char *view_get_shell(struct sway_view *view);
 void view_get_constraints(struct sway_view *view, double *min_width,
 		double *max_width, double *min_height, double *max_height);
 
+/**
+ * Returns the geometry (box) used to configure a view.
+ * The box sizes in surface units and, for Xwayland views, the position in the
+ * coordinates of the X server.
+ * `lx`, `ly` are the position of the content in layout units, `width` and
+ * `height` its size in surface units.
+ */
+void view_get_configure_box(struct sway_view *view, double lx, double ly,
+	double width, double height, struct wlr_box *box);
+
 uint32_t view_configure(struct sway_view *view, double lx, double ly, double width,
 	double height);
 
@@ -353,10 +363,11 @@ struct sway_view *view_from_wlr_xwayland_surface(
 
 /**
  * The position in the X11 screen of a view with its content at lx, ly in
- * layout coordinates. It is the one used when configuring the view.
+ * layout coordinates, and an X11 window of size width, height. It is the one
+ * used when configuring the view.
  */
 void view_get_xwayland_position(struct sway_view *view, double lx, double ly,
-	int *x, int *y);
+	int width, int height, int *x, int *y);
 #endif
 struct sway_view *view_from_wlr_surface(struct wlr_surface *surface);
 
@@ -403,6 +414,15 @@ void view_set_content_scale(struct sway_view *view, float scale);
 
 float view_get_content_scale(struct sway_view *view);
 
+/**
+ * Surface units per layout unit of the content of the view
+ */
+double view_get_surface_units(struct sway_view *view);
+
+double view_layout_to_surface(struct sway_view *view, double length);
+
+double view_surface_to_layout(struct sway_view *view, double length);
+
 void view_reset_content_scale(struct sway_view *view);
 
 void view_increment_content_scale(struct sway_view *view, double increment);
@@ -416,6 +436,13 @@ void xdg_toplevel_tag_manager_v1_handle_set_tag(struct wl_listener *listener, vo
 void view_reconfigure(struct sway_view *view);
 
 void view_get_animation_scales(struct sway_view *view, double *wscale, double *hscale);
+
+/**
+ * The size of the content of a view (in layout coordinates) in the current frame
+ * of an animation, or its final one if there is no animation.
+ */
+void view_get_animation_sizes(struct sway_view *view,
+	const struct sway_container_state *state, double *wt, double *ht);
 
 /**
  * Returns the combination of workspace and content scale, or -1.0 if it is

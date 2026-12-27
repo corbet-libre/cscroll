@@ -65,6 +65,7 @@ struct wlr_scene_workspace_data {
 	double width, height;
 	double scale;
 	double wx, wy; // workspace origin wrt physical output (for virtual outputs)
+	double ox, oy; // position of its output in the layout
 };
 
 struct wlr_scene_view_data {
@@ -81,12 +82,11 @@ struct wlr_scene_layer_surface_data {
 /* Implemented by the compositor */
 struct wlr_scene_callbacks {
 	bool (*fullscreen_global_enabled)(void);
-	bool (*overview_workspaces_enabled)(void);
 	bool (*node_at_tree)(struct wlr_scene_tree *tree, double lx, double ly,
 			struct wlr_scene_node_at_data *data);
 	bool (*node_at)(struct wlr_scene_node *node, double lx, double ly,
 			struct wlr_scene_node_at_data *data);
-	bool (*workspace_data)(struct wlr_scene_node *node, struct wlr_scene_workspace_data *data);
+	bool (*workspace_data)(void *workspace, struct wlr_scene_workspace_data *data);
 	bool (*view_data)(struct wlr_surface *surface, struct wlr_scene_view_data *data);
 	bool (*node_get_parent_total_scale)(struct wlr_scene_node *node, double *scale);
 	double (*view_content_scale)(struct wlr_surface *surface);
@@ -101,13 +101,13 @@ enum wlr_scene_node_type {
 	WLR_SCENE_NODE_BUFFER,
 	WLR_SCENE_NODE_DECORATION,
 	WLR_SCENE_NODE_SHADOW,
+	WLR_SCENE_NODE_BLUR,
 };
 
 struct wlr_scene_node_info {
 	struct wlr_output *wlr_output;	// wlr_output the node belongs to (if tiled, otherwise NULL)
 	void *workspace;
 	struct wlr_box output_box;  // if not empty, clips the node and its descendants
-	bool background;	// bakground layer shell, usually the wallpaper
 };
 
 /** A node is an object in the scene. */
@@ -120,6 +120,7 @@ struct wlr_scene_node {
 
 	bool enabled;
 	double x, y; // relative to parent
+	double unscaled_x, unscaled_y; // x, y before applying the scale of the view
 
 	struct {
 		struct wl_signal destroy;
@@ -131,6 +132,8 @@ struct wlr_scene_node {
 
 	struct {
 		pixman_region32_t visible;
+		pixman_region32_t unoccluded;
+		uint64_t blur_outputs;
 	} WLR_PRIVATE;
 
 	struct wlr_scene_node_info info;
@@ -151,6 +154,7 @@ struct wlr_scene_tree {
 	struct {
 		struct wlr_fbox bounding_box;
 		bool bounding_box_valid;
+		bool workspace_inside;
 	} WLR_PRIVATE;
 };
 
@@ -177,6 +181,8 @@ struct wlr_scene {
 		bool direct_scanout;
 		bool calculate_visibility;
 		bool highlight_transparent_region;
+
+		size_t blur_nodes;
 	} WLR_PRIVATE;
 };
 
@@ -220,6 +226,9 @@ struct wlr_scene_decoration {
 	float border_top_color[4], border_bottom_color[4], border_left_color[4], border_right_color[4];
 	bool dim;
 	float dim_color[4];
+	struct {
+		bool whole_pixels; // renders fully on whole pixels
+	} WLR_PRIVATE;
 };
 
 struct wlr_scene_shadow {
@@ -233,6 +242,15 @@ struct wlr_scene_shadow {
 	double blur;
 	double offset[2];
 	float color[4];
+};
+
+struct wlr_scene_blur {
+	struct wlr_scene_node node;
+	double width, height;
+	struct wlr_scene_decoration *decoration; // may be NULL
+	float alpha;
+	int passes; // each pass doubles the radius
+	float size; // distance between samples in layout pixels
 };
 
 struct wlr_scene_outputs_update_event {
@@ -294,6 +312,7 @@ struct wlr_scene_buffer {
 		bool own_buffer;
 		int buffer_width, buffer_height;
 		bool buffer_is_opaque;
+		bool opaque_window;
 
 		struct wlr_drm_syncobj_timeline *wait_timeline;
 		uint64_t wait_point;
@@ -362,6 +381,10 @@ struct wlr_scene_output {
 		uint64_t in_point;
 		struct wlr_drm_syncobj_timeline *out_timeline;
 		uint64_t out_point;
+
+		// Region the blur nodes read to compute blur, in layout coordinates
+		pixman_region32_t blur_halo;
+		pixman_region32_t blur_damage;
 	} WLR_PRIVATE;
 };
 
@@ -396,6 +419,11 @@ void wlr_scene_node_set_enabled(struct wlr_scene_node *node, bool enabled);
  * Set the position of the node relative to its parent.
  */
 void wlr_scene_node_set_position(struct wlr_scene_node *node, double x, double y);
+/**
+ * Apply the current scale of the view to the positions of a node in it and
+ * all of its children. Needed every time the scale of the view changes.
+ */
+void wlr_scene_node_rescale_position(struct wlr_scene_node *node);
 /**
  * Move the node right above the specified sibling.
  * Asserts that node and sibling are distinct and share the same parent.
@@ -492,6 +520,11 @@ void wlr_scene_node_info_set_workspace(struct wlr_scene_node *node,
  */
 void wlr_scene_node_info_reset_workspace(struct wlr_scene_node *node,
 	void *workspace);
+
+/**
+ * Workspaces overview requires a visibility recompute and damaging outputs.
+ */
+void wlr_scene_update_workspaces(struct wlr_scene *scene);
 
 /**
  * Create a new scene-graph.
@@ -689,6 +722,40 @@ struct wlr_scene_shadow *wlr_scene_shadow_create(struct wlr_scene_tree *parent,
 void wlr_scene_shadow_set_properties(struct wlr_scene_shadow *shadow,
 	double width, double height, bool enabled, bool dynamic,
 	double size, double blur, const double offset[static 2], float color[4]);
+
+/**
+ * Add a node that blurs what is below it to the scene-graph.
+ *
+ * It is created with one pass, a size of 1 and full alpha. If there is a
+ * decoration, its corners are the ones of the outer edge of the decoration
+ */
+struct wlr_scene_blur *wlr_scene_blur_create(struct wlr_scene_tree *parent,
+	struct wlr_scene_decoration *decoration, double width, double height);
+
+/**
+ * Set the width and height of an existing blur node.
+ */
+void wlr_scene_blur_set_size(struct wlr_scene_blur *blur, double width, double height);
+
+/**
+ * Set the alpha of an existing blur node, between 0 and 1.
+ */
+void wlr_scene_blur_set_alpha(struct wlr_scene_blur *blur, float alpha);
+
+/**
+ * Set the parameters of an existing blur node.
+ *
+ * `passes` is the number of times the image is halved, between 1 and
+ * WLR_RENDER_BLUR_MAX_PASSES, or 0 for no blur. Each pass doubles the radius.
+ * `size` is the distance between samples, in layout pixels, for finer control.
+ */
+void wlr_scene_blur_set_params(struct wlr_scene_blur *blur, int passes, float size);
+
+/**
+ * Get the closest length to `length` that is a whole number of pixels on an
+ * output with this scale, rounding like the scene does when it renders.
+ */
+double wlr_scene_snap_length(double length, double scale);
 
 /**
  * Add a node displaying a buffer to the scene-graph.
