@@ -183,9 +183,6 @@ enum sway_container_layout layout_get_type(struct sway_workspace *workspace);
 enum sway_container_layout layout_get_default_type(struct sway_workspace *workspace);
 // Apply layout_follow_output to a workspace that just changed output or virtual output.
 void layout_follow_output(struct sway_workspace *workspace);
-// Swap width and height fractions of the workspace's tiled containers and their windows.
-// Call it exactly when the layout axis changes (not when it is set to the type it already has).
-void layout_transpose_fractions(struct sway_workspace *workspace);
 
 // Toggle overview will only trigger a workspace arrangement where it will call
 // layout_overview_recompute_scale()
@@ -259,7 +256,7 @@ bool layout_container_is_split(struct sway_container *container);
 // The child of its toplevel that is `container` or contains it, NULL for a toplevel
 struct sway_container *layout_container_get_toplevel_child(struct sway_container *container);
 
-// Transpose a top level container
+// Transpose a container and its descendants
 void layout_container_transpose(struct sway_container *container);
 
 // Resizing `container` along `axis` inside of a split changes its fraction.

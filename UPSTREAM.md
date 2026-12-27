@@ -51,9 +51,14 @@ runtime or packages a helper that is tightly coupled to its runtime protocol.
 - Opt-in `layout_follow_output` makes workspace moves follow the destination
   layout for both existing tiled windows and future insertion, including
   hotplug evacuation and restoration and moves between the virtual outputs of
-  one output (the virtual output's own `layout_type` wins). The size fractions
-  transpose with the axis (columns become rows, width becomes height), so a
-  moved window looks like one made natively on the destination output.
+  one output (the virtual output's own `layout_type` wins). A moved
+  window looks like one made natively on the destination output, because its
+  sizes transpose with it (next entry).
+- `layout_container_transpose()` transposes the size fractions along with the
+  layout, at every level of a nested container. Upstream turns only the
+  top-level container and keeps the fractions, so `layout_transpose` and moves
+  between workspaces of different orientation distort the windows. A candidate
+  for upstream.
 - Directional moves that fall through to another workspace include empty
   declared workspace slots, using numeric/declaration order, the existing
   output-priority rules and `workspace_switch_wrapping`, per virtual output.

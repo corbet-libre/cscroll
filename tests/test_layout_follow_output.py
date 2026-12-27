@@ -249,3 +249,38 @@ workspace 0 output HEADLESS-1:0
                 f"return scroll.workspace_get_layout_type({ws})"
             ) == "horizontal"
             assert compositor.execute_lua(f"return scroll.view_get_container({view})")
+
+
+@pytest.mark.parametrize("target,layout,fractions", [
+    ("horizontal", "vertical", (0.5, 1.0)),
+    ("vertical", "horizontal", (1.0, 0.5)),
+])
+def test_follow_output_after_lua_changed_the_type(
+    scroll_compositor_binary, tmp_path, target, layout, fractions,
+):
+    """Lua's workspace_set_layout_type() turns the workspace and not its columns. The next
+    move must bring both to the destination's layout, whichever of the two was wrong."""
+    config = f"""xwayland disable
+animations enabled no
+default_orientation horizontal
+layout_follow_output yes
+output HEADLESS-2 layout_type {target}
+workspace 0
+"""
+    with run_compositor(scroll_compositor_binary, tmp_path, config) as compositor:
+        compositor.ipc.sock.settimeout(10)
+        compositor.cmd("create_output")
+        compositor.wait_for_idle()
+        compositor.cmd("workspace 0")
+        with wayland_client(compositor, "lua-turned"):
+            wait_for_client_map(compositor, "lua-turned")
+            ws = compositor.execute_lua("return scroll.focused_workspace()")
+            compositor.execute_lua(f"scroll.workspace_set_layout_type({ws}, 'vertical')")
+            compositor.cmd("move workspace to output HEADLESS-2")
+            compositor.wait_for_idle()
+            assert compositor.execute_lua(
+                f"return scroll.workspace_get_layout_type({ws})"
+            ) == target
+            column, _ = _container_and_window(compositor, "lua-turned")
+            assert column["layout"] == layout
+            assert _fractions(compositor, "lua-turned") == (fractions, fractions)

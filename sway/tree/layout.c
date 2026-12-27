@@ -108,33 +108,10 @@ enum sway_container_layout layout_get_type(struct sway_workspace *workspace) {
 	return workspace->layout.type;
 }
 
-static void container_swap_fractions(struct sway_container *con) {
-	double tmp = con->width_fraction;
-	con->width_fraction = con->height_fraction;
-	con->height_fraction = tmp;
-	tmp = con->toggle_size.saved_width_fraction;
-	con->toggle_size.saved_width_fraction = con->toggle_size.saved_height_fraction;
-	con->toggle_size.saved_height_fraction = tmp;
-}
-
-// A workspace whose axis flips (layout_follow_output, on a move between a landscape and a
-// portrait output) must flip the size fractions with it. The layout type and the containers'
-// own layout are transposed, but a column of width 0.5 and height 1.0 would stay 0.5 by 1.0
-// as a row: half the width of the screen and a whole screen along the scrolling direction,
-// where the destination output's own windows are layout_default_width wide and
-// layout_default_height high (1.0 by 0.5 on a portrait output that declares so). Columns
-// become rows and width becomes height, so every tiled container and every window directly
-// inside it swaps its two fractions, keeping the windows' relative sizes.
-void layout_transpose_fractions(struct sway_workspace *workspace) {
-	for (int i = 0; i < workspace->tiling->length; ++i) {
-		struct sway_container *con = workspace->tiling->items[i];
-		container_swap_fractions(con);
-		if (con->pending.children) {
-			for (int j = 0; j < con->pending.children->length; ++j) {
-				container_swap_fractions(con->pending.children->items[j]);
-			}
-		}
-	}
+static void swap_doubles(double *a, double *b) {
+	double tmp = *a;
+	*a = *b;
+	*b = tmp;
 }
 
 bool layout_container_is_toplevel(struct sway_container *container) {
@@ -153,9 +130,27 @@ struct sway_container *layout_container_get_toplevel_child(struct sway_container
 	return container->pending.parent ? container : NULL;
 }
 
+// Columns become rows, so width becomes height at every level: a column of
+// 0.5 by 1.0 that kept its fractions would be a row half the workspace wide
+// and a whole workspace high.
 void layout_container_transpose(struct sway_container *container) {
-	container->pending.layout = container->pending.layout == L_HORIZ ? L_VERT : L_HORIZ;
-	container_update_representation(container);
+	swap_doubles(&container->width_fraction, &container->height_fraction);
+	swap_doubles(&container->toggle_size.saved_width_fraction,
+		&container->toggle_size.saved_height_fraction);
+	swap_doubles(&container->toggle_size.toggled_width_fraction,
+		&container->toggle_size.toggled_height_fraction);
+	if (container->pending.children) {
+		if (container->pending.layout == L_HORIZ) {
+			container->pending.layout = L_VERT;
+		} else if (container->pending.layout == L_VERT) {
+			container->pending.layout = L_HORIZ;
+		}
+		// Recurse first so parent representations see transposed children.
+		for (int i = 0; i < container->pending.children->length; ++i) {
+			layout_container_transpose(container->pending.children->items[i]);
+		}
+		container_update_representation(container);
+	}
 	node_set_dirty(&container->node);
 }
 
@@ -901,18 +896,15 @@ void layout_follow_output(struct sway_workspace *workspace) {
 		return;
 	}
 	enum sway_container_layout type = layout_get_default_type(workspace);
-	const bool axis_changes = layout_get_type(workspace) != type;
 	layout_set_type(workspace, type);
 	workspace->layout.modifiers.mode = type;
-	if (axis_changes) {
-		// Sizes transpose with the axis, or a column made for a landscape output
-		// becomes a half-width, full-height row on a portrait one.
-		layout_transpose_fractions(workspace);
-	}
 	for (int i = 0; i < workspace->tiling->length; ++i) {
 		struct sway_container *con = workspace->tiling->items[i];
-		con->pending.layout = type == L_HORIZ ? L_VERT : L_HORIZ;
-		container_update_representation(con);
+		// Ask the container, not the workspace's previous type: Lua's
+		// workspace_set_layout_type() changes that one alone.
+		if (con->pending.layout == type) {
+			layout_container_transpose(con);
+		}
 	}
 	workspace_update_representation(workspace);
 }
