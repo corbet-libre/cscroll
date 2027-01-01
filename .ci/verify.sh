@@ -6,7 +6,7 @@ export RUNNER_TEMP="${RUNNER_TEMP:-$(mktemp -d)}"
 # this exact checkout so every cscroll change runs the real regressions.
 # The runner checkout is shallow: "?shallow=1" lets nix fetch it without a revCount.
 nix build \
-  'git+https://git.corbet.ch/corbet-nix/nixscroll?rev=6c1f986344d6034236e4b1674a41af0081711373'#checks.x86_64-linux.runtime-lifetime \
+  'git+https://git.corbet.ch/corbet-nix/nixscroll?rev=e7d1125364183bd441cebe9041f86a1b34d917c8'#checks.x86_64-linux.runtime-lifetime \
   --override-input cscroll "git+file://$PWD?shallow=1" \
   --no-write-lock-file --no-link --print-build-logs
 
